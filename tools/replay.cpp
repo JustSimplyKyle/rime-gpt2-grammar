@@ -13,6 +13,7 @@
 //   bopomofo     Dachen keyboard keys, tones as keys (1st: space)    5j/4        bopomofo, bopomofo_tw
 //   chasew       chasew's internal spelling (its chord composer's)   ZuG4        chasew
 //
+// --plain leaves pk_debug off: the menu as a user sees it (tools/tune.py needs the debug comments).
 // --keys also times each syllable as it is added (the composition after every key), with reranking off and
 // on, into "keys_off_ms"/"keys_on_ms".
 #include <rime_api.h>
@@ -209,7 +210,7 @@ double Compose(RimeApi* api, RimeSessionId session, const std::string& input) {
 
 int main(int argc, char** argv) {
   std::string shared, user, schema, format;
-  bool keys = false;
+  bool keys = false, plain = false;
   long limit = -1;
   std::vector<std::string> files;
   for (int i = 1; i < argc; i++) {
@@ -220,6 +221,7 @@ int main(int argc, char** argv) {
     else if (a == "--format" && i + 1 < argc) format = argv[++i];
     else if (a == "--limit" && i + 1 < argc) limit = std::stol(argv[++i]);
     else if (a == "--keys") keys = true;
+    else if (a == "--plain") plain = true;  // the menu as a user sees it: no debug comments, extra sentences hidden
     else files.push_back(a);
   }
   if (shared.empty() || user.empty() || schema.empty() || format.empty() || files.empty()) {
@@ -248,7 +250,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "cannot select schema %s\n", schema.c_str());
     return 1;
   }
-  api->set_property(session, "pk_debug", "1");
+  const char* debug = plain ? "0" : "1";
+  api->set_property(session, "pk_debug", debug);
 
   long rows = 0, skipped = 0;
   for (const std::string& file : files) {
@@ -305,7 +308,7 @@ int main(int argc, char** argv) {
           }
           (mode[0] == '0' ? keysOff : keysOn) = "[" + times + "]";
         }
-        api->set_property(session, "pk_debug", "1");
+        api->set_property(session, "pk_debug", debug);
       }
       api->clear_composition(session);
 
