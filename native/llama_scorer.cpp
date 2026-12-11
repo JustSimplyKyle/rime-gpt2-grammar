@@ -103,7 +103,21 @@ class LlamaScorer final : public Scorer {
     if (model_) llama_model_free(model_);
   }
 
-  bool Load(const std::string& path, const std::string& device, std::string* error) {
+  bool Load(const std::string& path, const std::string& spec, std::string* error) {
+    // "NAME:TARGET": a backend's own target, for OpenVINO (one ggml device, OPENVINO0, whose hardware
+    // GGML_OPENVINO_DEVICE picks: CPU, GPU, GPU.1, NPU). It is read when the backend starts, so it is set
+    // before the backends load: in one process, the first OpenVINO model decides it.
+    std::string device = spec;
+    if (size_t colon = spec.find(':'); colon != std::string::npos) {
+      device = spec.substr(0, colon);
+      const std::string target = spec.substr(colon + 1);
+      if (device.rfind("OPENVINO", 0) == 0) {
+        setenv("GGML_OPENVINO_DEVICE", target.c_str(), 1);
+      } else {
+        if (error) *error = "only OPENVINO devices take a target (" + spec + ")";
+        return false;
+      }
+    }
     Initialize();
     if (!LoadVocabulary(path, error)) return false;
 
@@ -125,10 +139,16 @@ class LlamaScorer final : public Scorer {
     context_ = llama_model_n_ctx_train(model_);
     vocab_ = llama_vocab_n_tokens(llama_model_get_vocab(model_));
 
+    if (std::string(ggml_backend_dev_name(dev)).rfind("OPENVINO", 0) == 0) {
+      nodes_ = 256;  // GGML_OPENVINO_PREFILL_CHUNK_SIZE's default: an NPU's static graph takes this many tokens
+    }
+    if (const char* target = std::getenv("GGML_OPENVINO_DEVICE"); target && nodes_ == 256) {
+      description_ += std::string(" → ") + target;
+    }
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = kNodes;
-    cp.n_batch = kNodes;
-    cp.n_ubatch = kNodes;  // one call, one graph
+    cp.n_ctx = static_cast<uint32_t>(nodes_);
+    cp.n_batch = static_cast<uint32_t>(nodes_);
+    cp.n_ubatch = static_cast<uint32_t>(nodes_);  // one call, one graph
     cp.n_seq_max = kSequences;
     cp.kv_unified = true;  // cells shared by the sequences of a prefix
     cp.no_perf = true;
@@ -140,7 +160,7 @@ class LlamaScorer final : public Scorer {
       if (error) *error = "llama.cpp cannot make a context for " + path;
       return false;
     }
-    batch_ = llama_batch_init(kNodes, 0, kSequences);
+    batch_ = llama_batch_init(static_cast<int32_t>(nodes_), 0, kSequences);
     return true;
   }
 
@@ -154,12 +174,12 @@ class LlamaScorer final : public Scorer {
 
   std::vector<double> score(const std::vector<std::vector<uint32_t>>& sequences) override {
     std::vector<double> result(sequences.size(), std::numeric_limits<double>::quiet_NaN());
-    // As many sequences per decode as fit kSequences and kNodes.
+    // As many sequences per decode as fit kSequences and nodes_.
     for (size_t from = 0; from < sequences.size();) {
       Trie trie;
       size_t to = from;
       for (; to < sequences.size() && to - from < kSequences; to++) {
-        if (trie.Added(Cut(sequences[to])) + trie.nodes.size() > kNodes) break;
+        if (trie.Added(Cut(sequences[to])) + trie.nodes.size() > nodes_) break;
         trie.Insert(Cut(sequences[to]), static_cast<int>(to - from));
       }
       if (to == from) {  // cannot happen: one sequence is at most context() nodes
@@ -175,7 +195,7 @@ class LlamaScorer final : public Scorer {
   std::string describe() const override { return description_; }
 
  private:
-  static constexpr size_t kNodes = 2048;    // tokens of one decode: the trie of a call
+  size_t nodes_ = 2048;                     // tokens of one decode: the trie of a call
   static constexpr size_t kSequences = 64;  // sentences of one decode
 
   struct Trie {

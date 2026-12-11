@@ -19,6 +19,9 @@ limit := "30"
 pace := "150"
 rounds := "1"
 ggml_backends := ""
+# Which llama.cpp build: "" (Vulkan) or openvino (Vulkan + OpenVINO: Intel CPU, GPU and NPU as OPENVINO0:<target>)
+variant := ""
+suffix := if variant == "" { "" } else { "-" + variant }
 chasew := env("CHASEW_DIR", home_directory() / "black-don-os/modules/core/chasew")
 
 # chasew is not in nixpkgs' rime-data: its sources come from black-don-os.
@@ -35,12 +38,12 @@ default:
 compare +zhuyin:
     @{{ snapshot }}
     @printf '%s\t%s\n' {{ quote(zhuyin) }} {{ quote(before) }} \
-      | nix run .#replay -- --schema {{ schema }} --format {{ format }} {{ data }} --compare --top {{ top }} 2> >({{ quiet }})
+      | nix run .#replay{{ suffix }} -- --schema {{ schema }} --format {{ format }} {{ data }} --compare --top {{ top }} 2> >({{ quiet }})
 
 # The same for a file of bopomofo lines (optionally TAB, then the text before)
 compare-file file:
     @{{ snapshot }}
-    @nix run .#replay -- --schema {{ schema }} --format {{ format }} {{ data }} --compare --top {{ top }} \
+    @nix run .#replay{{ suffix }} -- --schema {{ schema }} --format {{ format }} {{ data }} --compare --top {{ top }} \
       < {{ quote(file) }} 2> >({{ quiet }})
 
 # compare on the setup fcitx5 runs now: its installed Rime data and filter, and a copy of your learned user dictionary
@@ -56,7 +59,7 @@ compare-live +zhuyin:
     cp -r "$HOME/.local/share/fcitx5/rime" "$work/user"
     chmod -R u+w "$work/user"
     {{ snapshot }}
-    replay=$(nix build --no-link --print-out-paths .#pksentence 2> >({{ quiet }}))/bin/pk-replay
+    replay=$(nix build --no-link --print-out-paths .#pksentence{{ suffix }} 2> >({{ quiet }}))/bin/pk-replay
     echo "live data: $rime/share/rime-data" >&2
     printf '%s\t%s\n' {{ quote(zhuyin) }} {{ quote(before) }} \
       | "$replay" --shared "$rime/share/rime-data" --user "$work/user" --schema {{ schema }} --format {{ format }} \
@@ -66,19 +69,19 @@ compare-live +zhuyin:
 [positional-arguments]
 score +sentences:
     @{{ snapshot }}
-    @model=$(nix build --no-link --print-out-paths .#rime-data 2> >({{ quiet }}))/share/rime-data/pk/sentence.bin; \
-      printf '%s\n' "$@" | nix run .#pkscore -- "$model" {{ quote(before) }} 2> >({{ quiet }})
+    @model=$(nix build --no-link --print-out-paths .#rime-data{{ suffix }} 2> >({{ quiet }}))/share/rime-data/pk/sentence.bin; \
+      printf '%s\n' "$@" | "$(nix build --no-link --print-out-paths .#pksentence{{ suffix }} 2> >({{ quiet }}))/bin/pkscore" "$model" {{ quote(before) }} 2> >({{ quiet }})
 
 # The ggml devices llama.cpp can use here (names for pk_rerank/device)
 devices:
     @{{ snapshot }}
-    @nix run .#pkscore -- --devices 2> >({{ quiet }})
+    @"$(nix build --no-link --print-out-paths .#pksentence{{ suffix }} 2> >({{ quiet }}))/bin/pkscore" --devices
 
 # llama.cpp on DEVICE against Project Key's CPU code: score differences and timing for FILE's sentences
 parity device="auto" file="tools/parity.txt":
     @{{ snapshot }}
-    @pk=$(nix build --no-link --print-out-paths .#rime-data 2> >({{ quiet }}))/share/rime-data/pk; \
-      nix run .#pkscore -- --check "$pk/sentence.bin" "$pk/sentence.gguf" --device {{ device }} --repeat 10 \
+    @pk=$(nix build --no-link --print-out-paths .#rime-data{{ suffix }} 2> >({{ quiet }}))/share/rime-data/pk; \
+      "$(nix build --no-link --print-out-paths .#pksentence{{ suffix }} 2> >({{ quiet }}))/bin/pkscore" --check "$pk/sentence.bin" "$pk/sentence.gguf" --device {{ device }} --repeat 10 \
         {{ quote(before) }} < {{ quote(file) }} 2> >({{ quiet }})
 
 # Per-key latency and CPU time while typing LIMIT dev sentences: Project Key's CPU code vs llama.cpp on DEVICE
@@ -87,7 +90,7 @@ bench-backends device="auto" limit="300":
     set -euo pipefail
     {{ snapshot }}
     mkdir -p out
-    replay=$(nix build --no-link --print-out-paths .#replay 2> >({{ quiet }}))/bin/pk-replay-rime
+    replay=$(nix build --no-link --print-out-paths .#replay{{ suffix }} 2> >({{ quiet }}))/bin/pk-replay-rime
     for backend in projectkey llama; do
       printf 'patch:\n  __include: pk_rerank:/patch\n  pk_rerank/backend: %s\n  pk_rerank/device: %s\n' \
         "$backend" {{ device }} > out/bench-$backend.custom.yaml
@@ -99,6 +102,7 @@ bench-backends device="auto" limit="300":
 
 # ENTRY: projectkey, llama (device auto) or llama:DEVICE (see `just devices`), e.g.
 #   just energy projectkey llama:Vulkan0 llama:CPU
+#   just variant=openvino energy projectkey llama:Vulkan0 llama:OPENVINO0:NPU llama:OPENVINO0:GPU
 # Typing `limit` dev sentences a key every `pace` ms, `rounds` times. CPU package energy (which holds integrated GPUs and NPUs)
 # needs perf access to RAPL: sudo sysctl kernel.perf_event_paranoid=0. ggml_backends=/a.so:/b.so adds backends.
 # Energy and CPU time per key of each ENTRY above Rime alone, typing at a human pace
@@ -106,7 +110,7 @@ energy *entries="projectkey llama":
     #!/usr/bin/env bash
     set -euo pipefail
     {{ snapshot }}
-    replay=$(nix build --no-link --print-out-paths .#replay 2> >({{ quiet }}))/bin/pk-replay-rime
+    replay=$(nix build --no-link --print-out-paths .#replay{{ suffix }} 2> >({{ quiet }}))/bin/pk-replay-rime
     ROUNDS={{ rounds }} GGML_BACKENDS={{ quote(ggml_backends) }} nix shell nixpkgs#perf nixpkgs#bc -c tools/energy.sh "$replay" \
       {{ schema }} {{ format }} {{ limit }} {{ pace }} {{ entries }} -- {{ data }}
 
@@ -114,7 +118,7 @@ energy *entries="projectkey llama":
 replay set="dev" *args:
     @{{ snapshot }}
     @mkdir -p out
-    @nix run .#replay -- --schema {{ schema }} --format {{ format }} {{ data }} --set {{ set }} {{ args }} \
+    @nix run .#replay{{ suffix }} -- --schema {{ schema }} --format {{ format }} {{ data }} --set {{ set }} {{ args }} \
       > out/{{ schema }}-{{ set }}.jsonl 2> >({{ quiet }})
     @python3 tools/tune.py out/{{ schema }}-{{ set }}.jsonl
 
@@ -126,7 +130,7 @@ tune file *args:
 bench limit="300":
     @{{ snapshot }}
     @mkdir -p out
-    @nix run .#replay -- --schema {{ schema }} --format {{ format }} {{ data }} --set dev --keys --limit {{ limit }} \
+    @nix run .#replay{{ suffix }} -- --schema {{ schema }} --format {{ format }} {{ data }} --set dev --keys --limit {{ limit }} \
       > out/{{ schema }}-bench.jsonl 2> >({{ quiet }})
     @python3 tools/tune.py out/{{ schema }}-bench.jsonl --weights 8 --margins 0 --gaps 0 --top 0 | tail -3
 
@@ -142,7 +146,7 @@ eval-all:
 
 [private]
 _eval:
-    @nix run .#replay -- --schema {{ schema }} --format {{ format }} {{ data }} --set dev \
+    @nix run .#replay{{ suffix }} -- --schema {{ schema }} --format {{ format }} {{ data }} --set dev \
       > out/{{ schema }}-dev.jsonl 2>/dev/null
 
 # Build the Rime data package (filter, Lua module, model, pk_rerank.yaml) into ./result

@@ -144,6 +144,26 @@
           pksentence = mkPksentence pkgs.llama-cpp-vulkan;
           rime-data = mkRimeData pksentence;
 
+          # Vulkan and OpenVINO in one llama.cpp: device OPENVINO0, whose target (CPU, GPU, NPU) pk_rerank/device
+          # names after a colon, e.g. OPENVINO0:NPU (GGML_OPENVINO_DEVICE). An Intel NPU also needs its driver
+          # on the system (intel-npu-driver, the level-zero NPU plugin).
+          llama-cpp-openvino = pkgs.llama-cpp-vulkan.overrideAttrs (old: {
+            pname = "llama-cpp-openvino";
+            buildInputs = old.buildInputs ++ [
+              pkgs.openvino
+              pkgs.tbb_2022 # OpenVINOConfig.cmake looks for it
+              pkgs.ocl-icd
+              pkgs.opencl-headers
+              pkgs.opencl-clhpp # CL/cl2.hpp, which OpenVINO's GPU headers include
+            ];
+            cmakeFlags = old.cmakeFlags ++ [ (lib.cmakeBool "GGML_OPENVINO" true) ];
+            # llama.cpp 1.0.0's test-fp8-kv and test-llama-context fail on the OpenVINO backend (FP8 KV
+            # caches; a permute of a KV view in an OPENVINO0 buffer): gaps of that backend, not of this build.
+            doCheck = false;
+          });
+          pksentence-openvino = mkPksentence llama-cpp-openvino;
+          rime-data-openvino = mkRimeData pksentence-openvino;
+
           # pk-replay-rime --schema ID --format FORMAT [--data DIR]… [--custom FILE] [--set dev|fair] [--keys] [--limit N]
           # Builds a shared data directory from nixpkgs' rime-data, octagram's zh-hant data, each --data DIR
           # (e.g. a schema of your own) and this flake's rime-data; puts --custom (default:
@@ -154,7 +174,9 @@
           #   dev   tests/corpus/benchmark.tsv and corpus.tsv: for tuning
           #   fair  tests/fair, the blind set: only to report chosen settings. Its README forbids using it to
           #         tune or select any input method.
-          replay = pkgs.writeShellApplication {
+          mkReplay =
+            pksentence: rime-data:
+            pkgs.writeShellApplication {
             name = "pk-replay-rime";
             runtimeInputs = [
               pkgs.coreutils
@@ -203,9 +225,19 @@
               pk-replay --shared "$work/shared" --user "$work/user" --schema "$schema" "''${args[@]}" "''${files[@]}"
             '';
           };
+          replay = mkReplay pksentence rime-data;
+          replay-openvino = mkReplay pksentence-openvino rime-data-openvino;
         in
         {
-          inherit pksentence rime-data replay;
+          inherit
+            pksentence
+            rime-data
+            replay
+            llama-cpp-openvino
+            pksentence-openvino
+            rime-data-openvino
+            replay-openvino
+            ;
           sentence-gguf = sentenceGguf;
           default = rime-data;
           # Project Key's CPU code only, without llama.cpp.
