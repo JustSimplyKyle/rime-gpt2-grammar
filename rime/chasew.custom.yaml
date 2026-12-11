@@ -1,0 +1,30 @@
+# chasew.custom.yaml: rerank chasew's sentence candidates with Project Key's sentence model (Plan A).
+#
+# Rime reads only one chasew.custom.yaml, so this one also carries the key_binder patch of
+# black-don-os/modules/core/chasew/chasew.custom.yaml: put this file in its place.
+# Needs lua/pk_rerank.lua, lua/pksentence.so and pk/sentence.bin in the Rime data (this flake's
+# packages.rime-data, given to fcitx5-rime's rimeDataPkgs).
+patch:
+  key_binder:
+    import_preset: default
+    bindings:
+      # - { accept: "Control+space", select: colemak, when: always}
+      - { accept: "Control+Shift_L", select: liur, when: always}
+      - { accept: "Control+Alt_L", select: iridium_bpmf, when: always}
+
+  # librime >= 1.17: the beam search (with the octagram grammar) gives several sentence candidates, not one.
+  translator/max_sentences: 10
+  # A sentence whose weight differs from the one before by more than this fraction is cut; the reranker
+  # can only pick among the sentences that survive.
+  translator/sentence_cutoff_threshold: 0.3
+
+  # Before the simplifier filters: the model reads Traditional Chinese only.
+  engine/filters/@before 0: lua_filter@*pk_rerank@pk_rerank
+
+  pk_rerank:
+    model: pk/sentence.bin
+    library: lua/pksentence.so
+    weight: 8.0
+    margin: 0.0
+    skip_gap: 0
+    max_candidates: 10
