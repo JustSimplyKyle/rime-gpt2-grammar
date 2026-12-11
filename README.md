@@ -85,6 +85,11 @@ forbids tuning on it.
     68.4% and McBopomofo to 73.4%.
   - **The rest:** about 5 points of vocabulary and weights. The test sets also favour McBopomofo: Project Key is
     built on its data, and both follow the MOE dictionary's readings.
+- **chasew as typed:** with chasew's short chord forms (`format=chasew-fuzzy`: medial dropped, form digit,
+  neutral tone as the first, e.g. `uo32S_41lo12…`), dev accuracy is 41.2% → 66.2% (oracle@10 71.0%), against
+  44.4% → 70.1% with full spellings. Asking Rime for 20 sentences helps fuzzy input (68.3%, oracle 75.8%), but
+  doubles the time: P95 per key 7.5 → 22 ms, max 35 → 82 ms. A schema can opt in with
+  `translator/max_sentences: 20`, `pk_rerank/max_candidates: 20`, `pk_rerank/window: 40`.
 - **Scoring in Taiwan forms:** converting terra/luna candidates with `t2tw` before scoring did worse on exact
   match (−2 points), so it isn't the default.
 - **Per-key latency:** reranking adds 3.6 ms at P50 and 6.4 ms at P95 per syllable (luna_pinyin; chasew: 3.1 / 7.8 ms).
