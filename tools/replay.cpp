@@ -11,8 +11,11 @@
 //   pinyin       toneless pinyin, syllables apart with '              zhong       luna_pinyin, *_simp, …
 //   terra        pinyin with terra_pinyin's tone keys - / < \ (neutral bare)  zhong\  terra_pinyin
 //   bopomofo     Dachen keyboard keys, tones as keys (1st: space)    5j/4        bopomofo, bopomofo_tw
-//   chasew       chasew's internal spelling (its chord composer's)   ZuG4        chasew
+//   chasew       chasew's full internal spelling                     ZuG4        chasew
+//   chasew-fuzzy chasew's short chord forms: medial dropped, form digit, neutral as 1   ZG43   chasew
 //
+// --compare reads hand-typed bopomofo (or, on a line without bopomofo, the schema's raw input) from stdin instead of test sets and prints, for each line, Rime's own
+// sentence order beside the reranked one, the menu as shown and the time per composition with and without.
 // --plain leaves pk_debug off: the menu as a user sees it (tools/tune.py needs the debug comments).
 // --keys also times each syllable as it is added (the composition after every key), with reranking off and
 // on, into "keys_off_ms"/"keys_on_ms".
@@ -21,6 +24,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -139,6 +143,22 @@ Spelling Spell(const std::string& format, const std::vector<std::string>& bopomo
     } else if (format == "chasew") {  // chasew's derives: xlit jqxrzcseRI → gkhnZCSooE
       out.syllables.push_back(Xlit(z, "jqxrzcseRI", "gkhnZCSooE"));
       out.separator = " ";
+    } else if (format == "chasew-fuzzy") {
+      // The short forms chasew's derives accept and its chords type: each syllable ends in its form's digit,
+      // so the input needs no delimiter (我試了 = uo32S_41lo12).
+      //   one letter          S4    → S_41   derive/^(\w)(\d)$/$1_${2}1/
+      //   two letters         uo3   → uo32   derive/^([A-Za-z]{2})(\d)$/$1${2}2/
+      //   initial+medial+final duE4 → dE43   derive/^(initial)[iuv](final)(\d)$/$1$2${3}3/  (medial dropped)
+      //                        ni/nu/nv + final → n…2                derive/^n[iuv](final)(\d)$/n$1${2}2/
+      //   neutral tone typed as the first: lo5 → lo1                 derive/(\w+)5/${1}1/
+      std::string c = Xlit(bare, "jqxrzcseRI", "gkhnZCSooE");
+      std::string t = tone == "5" ? "1" : tone;
+      if (c.size() == 1) out.syllables.push_back(c + "_" + t + "1");
+      else if (c.size() == 2) out.syllables.push_back(c + t + "2");
+      else if (c.size() == 3 && c[0] == 'n') out.syllables.push_back(std::string{c[0], c[2]} + t + "2");
+      else if (c.size() == 3) out.syllables.push_back(std::string{c[0], c[2]} + t + "3");
+      else *ok = false;
+      out.separator = "";
     } else {
       *ok = false;
     }
@@ -208,9 +228,156 @@ double Compose(RimeApi* api, RimeSessionId session, const std::string& input) {
 
 }  // namespace
 
+// Bopomofo as typed by hand: syllables apart by spaces or ended by a tone mark (ㄨㄛˇㄒㄧㄝˇ), a neutral
+// tone mark before or after its syllable (˙ㄌㄜ or ㄌㄜ˙). A first-tone syllable needs a space or ˉ after it.
+std::vector<std::string> Syllables(const std::string& text) {
+  std::vector<std::string> out;
+  std::string current;
+  bool neutral = false;  // a ˙ before the syllable
+  auto end = [&] {
+    if (!current.empty()) out.push_back(current + (neutral ? "˙" : ""));
+    current.clear();
+    neutral = false;
+  };
+  for (uint32_t c : Decode(text)) {
+    std::string utf8;
+    if (c < 0x80) utf8 = static_cast<char>(c);
+    else if (c < 0x800) utf8 = {static_cast<char>(0xC0 | (c >> 6)), static_cast<char>(0x80 | (c & 0x3F))};
+    else utf8 = {static_cast<char>(0xE0 | (c >> 12)), static_cast<char>(0x80 | ((c >> 6) & 0x3F)), static_cast<char>(0x80 | (c & 0x3F))};
+    if (c == ' ' || c == '\t' || c == U'\u3000') {
+      end();
+    } else if (c == U'˙' && current.empty()) {
+      neutral = true;
+    } else if (c == U'ˊ' || c == U'ˇ' || c == U'ˋ' || c == U'˙' || c == U'ˉ') {
+      current += utf8;
+      end();
+    } else {
+      current += utf8;
+    }
+  }
+  end();
+  return out;
+}
+
+struct Scored {
+  size_t rime_index = 0;
+  double rime = 0, lm = 0;
+  bool has_lm = false;
+  std::string text;
+};
+
+// The sentences of a debug menu (comments "pk i=… rime=… lm=…"), in the filter's order.
+std::vector<Scored> Sentences(const std::vector<Candidate>& menu) {
+  std::vector<Scored> out;
+  for (const Candidate& c : menu) {
+    Scored s;
+    char lm[32] = {0};
+    if (std::sscanf(c.comment.c_str(), "pk i=%zu rime=%lf lm=%31s", &s.rime_index, &s.rime, lm) == 3) {
+      s.has_lm = std::strcmp(lm, "-") != 0;
+      if (s.has_lm) s.lm = std::atof(lm);
+      s.text = c.text;
+      out.push_back(s);
+    }
+  }
+  return out;
+}
+
+double Median(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  return v.empty() ? 0 : v[v.size() / 2];
+}
+
+// --compare: each stdin line is bopomofo, optionally followed by a tab and the text written before it.
+// Prints Rime's own order next to the reranked one, the menu as shown, and the time either takes.
+int Compare(RimeApi* api, RimeSessionId session, const std::string& format, size_t top) {
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    std::string zhuyin = line, before;
+    if (size_t tab = line.find('\t'); tab != std::string::npos) {
+      zhuyin = line.substr(0, tab);
+      before = line.substr(tab + 1);
+    }
+    // A line with no bopomofo is the schema's own input, as typed (uo32S_41lo12…), and goes in unchanged.
+    bool raw = !zhuyin.empty();
+    for (uint32_t c : Decode(zhuyin)) {
+      if (c >= 0x3100 && c <= 0x312F) raw = false;
+    }
+    std::string input, shown_syllables;
+    if (raw) {
+      input = shown_syllables = zhuyin;
+    } else {
+      std::vector<std::string> syllables = Syllables(zhuyin);
+      if (syllables.empty()) continue;
+      bool ok = true;
+      Spelling spelling = Spell(format, syllables, &ok);
+      for (const std::string& s : syllables) shown_syllables += (shown_syllables.empty() ? "" : " ") + s;
+      if (!ok) {
+        std::printf("%s\n  cannot spell this as %s input\n\n", shown_syllables.c_str(), format.c_str());
+        continue;
+      }
+      input = Join(spelling, spelling.syllables.size());
+    }
+    api->set_property(session, "pk_before", before.c_str());
+
+    // Timings, three runs each with the composition cleared: the first reranked run reads every sentence with
+    // the model; later ones find them in its cache, as when a composition is shown again.
+    std::vector<double> off, on;
+    for (int run = 0; run < 3; run++) {
+      for (const char* mode : {"0", "1"}) {
+        api->set_property(session, "pk_rerank", mode);
+        api->set_property(session, "pk_debug", "0");
+        api->clear_composition(session);
+        (mode[0] == '0' ? off : on).push_back(Compose(api, session, input));
+      }
+    }
+    std::vector<Candidate> shown = Menu(api, session, 12);  // the last run: reranked, as a user sees it
+    api->set_property(session, "pk_debug", "1");
+    api->clear_composition(session);
+    Compose(api, session, input);
+    std::vector<Scored> reranked = Sentences(Menu(api, session, 60));
+    api->clear_composition(session);
+
+    std::printf("%s\n  input %s", shown_syllables.c_str(), input.c_str());
+    if (!before.empty()) std::printf("   after「%s」", before.c_str());
+    std::printf("\n");
+    if (reranked.empty()) {
+      std::printf("  no sentence candidates (a phrase covers the input, or no pk_rerank in this schema)\n");
+    } else {
+      std::vector<Scored> rime = reranked;
+      std::sort(rime.begin(), rime.end(), [](const Scored& a, const Scored& b) { return a.rime_index < b.rime_index; });
+      std::printf("  Rime alone                                  │ with pk_rerank\n");
+      for (size_t k = 0; k < std::min(top, rime.size()); k++) {
+        const Scored &l = rime[k], &r = reranked[k];
+        // CJK text is two columns wide in a terminal: pad by characters, not bytes.
+        auto pad = [](const std::string& t, size_t width) {
+          size_t cols = 0;
+          for (uint32_t c : Decode(t)) cols += c < 0x1100 ? 1 : 2;
+          return t + std::string(width > cols ? width - cols : 1, ' ');
+        };
+        char left[64], right[96];
+        std::snprintf(left, sizeof left, "%7.2f", l.rime);
+        if (r.has_lm)
+          std::snprintf(right, sizeof right, "lm %7.2f  (Rime #%zu)", r.lm, r.rime_index);
+        else
+          std::snprintf(right, sizeof right, "lm       -  (Rime #%zu)", r.rime_index);
+        std::printf("  %2zu %s%s │ %s%s%s\n", k + 1, pad(l.text, 32).c_str(), left, pad(r.text, 32).c_str(), right,
+                    l.text != r.text && k == 0 ? "  ← changed" : "");
+      }
+      if (rime.size() > top) std::printf("  … %zu sentences in all\n", rime.size());
+    }
+    std::printf("  menu:");
+    for (size_t k = 0; k < shown.size() && k < 8; k++) std::printf(" %zu.%s", k + 1, shown[k].text.c_str());
+    std::printf("\n  per composition: Rime alone %.1f ms; with pk_rerank %.1f ms the first time (the model reads "
+                "every sentence), %.1f ms again (cached)\n\n",
+                Median(off), on[0], std::min(on[1], on[2]));
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   std::string shared, user, schema, format;
-  bool keys = false, plain = false;
+  bool keys = false, plain = false, compare = false;
+  size_t top = 5;
   long limit = -1;
   std::vector<std::string> files;
   for (int i = 1; i < argc; i++) {
@@ -221,14 +388,17 @@ int main(int argc, char** argv) {
     else if (a == "--format" && i + 1 < argc) format = argv[++i];
     else if (a == "--limit" && i + 1 < argc) limit = std::stol(argv[++i]);
     else if (a == "--keys") keys = true;
+    else if (a == "--compare") compare = true;
+    else if (a == "--top" && i + 1 < argc) top = std::stoul(argv[++i]);
     else if (a == "--plain") plain = true;  // the menu as a user sees it: no debug comments, extra sentences hidden
     else files.push_back(a);
   }
-  if (shared.empty() || user.empty() || schema.empty() || format.empty() || files.empty()) {
+  if (shared.empty() || user.empty() || schema.empty() || format.empty() || (files.empty() && !compare)) {
     std::fprintf(stderr,
-                 "usage: %s --shared DIR --user DIR --schema ID --format pinyin|terra|bopomofo|chasew "
-                 "[--keys] [--limit N] FILE.tsv...\n",
-                 argv[0]);
+                 "usage: %s --shared DIR --user DIR --schema ID --format pinyin|terra|bopomofo|chasew|chasew-fuzzy "
+                 "[--keys] [--limit N] [--plain] FILE.tsv...\n"
+                 "       %s ... --compare [--top N] < bopomofo lines (optionally TAB text before)\n",
+                 argv[0], argv[0]);
     return 2;
   }
 
@@ -241,6 +411,7 @@ int main(int argc, char** argv) {
   traits.distribution_version = "0";
   traits.app_name = "rime.pk-replay";
   traits.min_log_level = 2;  // errors only
+  traits.log_dir = "";        // to stderr, not files in /tmp
   api->setup(&traits);
   api->initialize(&traits);
   if (api->start_maintenance(True)) api->join_maintenance_thread();
@@ -252,6 +423,13 @@ int main(int argc, char** argv) {
   }
   const char* debug = plain ? "0" : "1";
   api->set_property(session, "pk_debug", debug);
+
+  if (compare) {
+    int status = Compare(api, session, format, top);
+    api->destroy_session(session);
+    api->finalize();
+    return status;
+  }
 
   long rows = 0, skipped = 0;
   for (const std::string& file : files) {

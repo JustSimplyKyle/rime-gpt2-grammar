@@ -97,6 +97,16 @@ forbids tuning on it.
 
 ## Development
 
+`just` (in the dev shell) wraps the common tasks; `just` alone lists them. For example:
+
+```sh
+just compare ㄨㄛˇ ㄒㄧㄝˇ ㄌㄜ˙ ㄧ ㄓㄥˇ ㄍㄜ˙ ㄓㄡ ㄇㄛˋ ㄉㄜ˙ ㄔㄥˊ ㄕˋ   # Rime alone vs with pk_rerank (this repo)
+just compare-live ㄨㄛˇㄗㄞˋㄕㄤˋㄒㄧㄢˋ                          # the same on fcitx5's installed setup
+just schema=bopomofo format=bopomofo before=我回家 compare ˙ㄉㄜ ㄕˊ ㄏㄡˋ
+just score 我寫了程式 我寫了城市                                 # the model alone
+just replay dev    # or bench, eval-all, check, redeploy
+```
+
 | path | |
 |---|---|
 | `native/pksentence.{h,cpp}` | C ABI around Project Key's `SentenceModel` (`pk_load`, `pk_score`, `pk_trim`) |

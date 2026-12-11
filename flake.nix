@@ -165,6 +165,9 @@
               cp -f "$custom" "$work/user/$schema.custom.yaml"
               # Rime deploys only the schemas default.yaml lists.
               printf 'patch:\n  schema_list:\n    - schema: %s\n' "$schema" > "$work/user/default.custom.yaml"
+              case " ''${args[*]} " in
+                *" --compare "*) files=() ;; # bopomofo from stdin instead of the test sets
+              esac
               pk-replay --shared "$work/shared" --user "$work/user" --schema "$schema" "''${args[@]}" "''${files[@]}"
             '';
           };
@@ -190,6 +193,7 @@
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.pksentence ];
           packages = [
+            pkgs.just
             pkgs.jujutsu
             pkgs.gdb
             pkgs.clang-tools
