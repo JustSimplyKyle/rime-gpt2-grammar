@@ -39,8 +39,17 @@ for hw in /sys/class/drm/card*/device/hwmon/hwmon*; do
   elif [ -r "$hw/power1_input" ]; then samplers+=("$hw/power1_input")
   fi
 done
-cpu_energy=0
-if perf stat -a -e power/energy-pkg/ -x, -o /dev/null true 2>/dev/null; then cpu_energy=1; fi
+cpu_energy=0 rapl=()
+if perf stat -a -e power/energy-pkg/ -x, -o /dev/null true 2>/dev/null; then
+  cpu_energy=1
+  # Every RAPL domain this CPU has: pkg (the package), and where present gpu (the integrated GPU, inside pkg)
+  # and psys (the whole platform, on laptops).
+  for domain in pkg gpu psys; do
+    perf stat -a -e "power/energy-$domain/" -x, -o /dev/null true 2>/dev/null && rapl+=("$domain")
+  done
+fi
+# Intel NPUs (intel_vpu, Linux 6.11+) report the time they spent running jobs, not their power.
+npu_busy=$(ls /sys/bus/pci/drivers/intel_vpu/*/npu_busy_time_us 2>/dev/null | head -1 || true)
 
 sample() {  # "seconds microwatts" (summed over the sampled sensors) into $1 until killed
   while :; do
@@ -53,30 +62,42 @@ sample() {  # "seconds microwatts" (summed over the sampled sensors) into $1 unt
 counter_sum() { local sum=0 v; for f in "${counters[@]}"; do read -r v < "$f"; sum=$((sum + v)); done; echo "$sum"; }
 calc() { echo "$*" | bc -l; }
 
-# measure ID COMMAND...: writes "gpu_J cpu_J wall_s cpu_time_s" to $work/ID.result.
+# measure ID COMMAND...: writes "gpu=J pkg=J [psys=J igpu=J] wall=s time=s npu=us" to $work/ID.result.
 measure() {
   local id=$1
   shift
-  local sampler="" e0 e1 t0 t1 gpu cpu=0
+  local sampler="" e0 e1 t0 t1 gpu n0=0 n1=0
   if [ ${#samplers[@]} -gt 0 ]; then sample "$work/$id.samples" & sampler=$!; fi
+  [ -n "$npu_busy" ] && read -r n0 < "$npu_busy"
   e0=$(counter_sum)
   t0=$(date +%s.%N)
   local wrap=(/run/current-system/sw/bin/time -f '%U %S' -o "$work/$id.time")
   if [ $cpu_energy = 1 ]; then
-    "${wrap[@]}" perf stat -a -e power/energy-pkg/ -x, -o "$work/$id.perf" -- "$@" > "$work/$id.out" 2> "$work/$id.err"
+    local events=()
+    for d in "${rapl[@]}"; do events+=(-e "power/energy-$d/"); done
+    "${wrap[@]}" perf stat -a "${events[@]}" -x, -o "$work/$id.perf" -- "$@" > "$work/$id.out" 2> "$work/$id.err"
   else
     "${wrap[@]}" "$@" > "$work/$id.out" 2> "$work/$id.err"
   fi
   t1=$(date +%s.%N)
   e1=$(counter_sum)
+  [ -n "$npu_busy" ] && read -r n1 < "$npu_busy"
   if [ -n "$sampler" ]; then kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; fi
   gpu=$(calc "($e1 - $e0) / 1000000")
   if [ -s "$work/$id.samples" ]; then
     gpu=$(calc "$gpu + $(awk 'NR > 1 { j += ($1 - t) * (w + $2) / 2e6 } { t = $1; w = $2 } END { printf "%.6f", j }' "$work/$id.samples")")
   fi
-  [ $cpu_energy = 1 ] && cpu=$(awk -F, '/energy-pkg/ {print $1}' "$work/$id.perf")
-  echo "$gpu $cpu $(calc "$t1 - $t0") $(awk '{print $1 + $2}' "$work/$id.time")" > "$work/$id.result"
+  local line="gpu=$gpu"
+  if [ $cpu_energy = 1 ]; then
+    for d in "${rapl[@]}"; do
+      line+=" $([ "$d" = gpu ] && echo igpu || echo "$d")=$(awk -F, -v e="energy-$d/" 'index($3, e) {print $1}' "$work/$id.perf")"
+    done
+  else
+    line+=" pkg=0"
+  fi
+  echo "$line wall=$(calc "$t1 - $t0") time=$(awk '{print $1 + $2}' "$work/$id.time") npu=$((n1 - n0))" > "$work/$id.result"
 }
+field() { sed -n "s/.*\b$2=\([^ ]*\).*/\1/p" "$work/$1.result"; }  # field ID NAME
 
 idle_window=0
 idle() {  # a measured idle window after an unmeasured settle; prints its id
@@ -128,49 +149,70 @@ for ((r = 1; r <= rounds; r++)); do
 done
 keys=$(sed -n 's/.*"paced_keys":\([0-9]*\).*/\1/p' "$work/r1c0.out")
 
-# Per run: energy above its idle (GPU + CPU), ± from the two idle windows, and CPU time.
-declare -A above uncert gpu_above cpu_above cputime
+# Per run and channel: energy above the run's idle (the mean power of the windows before and after it), and
+# an error bar from their difference. Channels: gpu (discrete GPUs' hwmon), pkg (CPU package, with any
+# integrated GPU and NPU), igpu (the integrated GPU, inside pkg), psys (the platform, around pkg).
+channels=(gpu pkg)
+for d in "${rapl[@]}"; do [ "$d" = gpu ] && channels+=(igpu); [ "$d" = psys ] && channels+=(psys); done
+declare -A above err total total_err cputime npu
 for run in "${runs[@]}"; do
   read -r r c i0 i1 <<< "$run"
-  read -r gpu cpu wall time < "$work/r${r}c$c.result"
-  read -r g0 p0 w0 _ < "$work/idle$i0.result"
-  read -r g1 p1 w1 _ < "$work/idle$i1.result"
-  gw=$(calc "($g0 / $w0 + $g1 / $w1) / 2") pw=$(calc "($p0 / $w0 + $p1 / $w1) / 2")
-  gpu_above[$r,$c]=$(calc "$gpu - $gw * $wall")
-  cpu_above[$r,$c]=$(calc "$cpu - $pw * $wall")
-  above[$r,$c]=$(calc "${gpu_above[$r,$c]} + ${cpu_above[$r,$c]}")
-  du=$(calc "($g0 / $w0 - $g1 / $w1) / 2") dp=$(calc "($p0 / $w0 - $p1 / $w1) / 2")
-  uncert[$r,$c]=$(calc "sqrt($du ^ 2) * $wall + sqrt($dp ^ 2) * $wall")
-  cputime[$r,$c]=$time
+  id="r${r}c$c" wall=$(field "r${r}c$c" wall)
+  w0=$(field "idle$i0" wall) w1=$(field "idle$i1" wall)
+  for ch in "${channels[@]}"; do
+    p0=$(calc "$(field "idle$i0" "$ch") / $w0") p1=$(calc "$(field "idle$i1" "$ch") / $w1")
+    above[$r,$c,$ch]=$(calc "$(field "$id" "$ch") - ($p0 + $p1) / 2 * $wall")
+    err[$r,$c,$ch]=$(calc "sqrt((($p0 - $p1) / 2) ^ 2) * $wall")
+  done
+  total[$r,$c]=$(calc "${above[$r,$c,gpu]} + ${above[$r,$c,pkg]}")
+  total_err[$r,$c]=$(calc "${err[$r,$c,gpu]} + ${err[$r,$c,pkg]}")
+  cputime[$r,$c]=$(field "$id" time)
+  npu[$r,$c]=$(field "$id" npu)
 done
 
 mean() { local s=0 k=0; for v in "$@"; do s=$(calc "$s + $v"); k=$((k + 1)); done; calc "$s / $k"; }
+over_rounds() {  # over_rounds ARRAY C [CH]: mean over rounds
+  local values=() r
+  for ((r = 1; r <= rounds; r++)); do
+    if [ $# -gt 2 ]; then values+=("$(eval "echo \${$1[$r,$2,$3]}")"); else values+=("$(eval "echo \${$1[$r,$2]}")"); fi
+  done
+  mean "${values[@]}"
+}
+
 printf '\n%d key(s) per run, %d round(s); idle windows %ss after %ss of settling\n' "$keys" "$rounds" "$idle_s" "$settle_s"
 [ $cpu_energy = 1 ] || echo "CPU energy not measured (perf needs RAPL access: sudo sysctl kernel.perf_event_paranoid=0): GPU only."
-printf '\n%-36s %11s %11s %8s │ %20s %16s\n' "" "GPU J>idle" "CPU J>idle" "CPU s" "mJ/key over Rime" "CPU ms/key over"
+[ -n "$npu_busy" ] || echo "No Intel NPU (intel_vpu) busy-time counter."
+printf '\nJ above idle per run:\n%-36s' ""
+for ch in "${channels[@]}"; do printf ' %9s' "$ch"; done
+printf ' %8s %8s │ %18s %12s\n' "CPU s" "NPU ms" "mJ/key over Rime" "CPU ms/key"
 for ((c = 0; c < n; c++)); do
-  g=() p=() t=() d=() u=()
-  for ((r = 1; r <= rounds; r++)); do
-    g+=("${gpu_above[$r,$c]}") p+=("${cpu_above[$r,$c]}") t+=("${cputime[$r,$c]}")
-    d+=("$(calc "1000 * (${above[$r,$c]} - ${above[$r,0]}) / $keys")")
-    u+=("$(calc "1000 * (${uncert[$r,$c]} + ${uncert[$r,0]}) / $keys")")
+  printf '%-36s' "${labels[$c]}"
+  for ch in "${channels[@]}"; do
+    [ "$ch" != gpu ] && [ $cpu_energy = 0 ] && { printf ' %9s' n/a; continue; }
+    printf ' %9.1f' "$(over_rounds above "$c" "$ch")"
   done
+  printf ' %8.1f %8.0f' "$(over_rounds cputime "$c")" "$(calc "$(over_rounds npu "$c") / 1000")"
   if [ "$c" = 0 ]; then
-    key="—" ms="—"
-  else
-    spread=0
-    if [ "$rounds" -gt 1 ]; then
-      lo=$(printf '%s\n' "${d[@]}" | sort -g | head -1) hi=$(printf '%s\n' "${d[@]}" | sort -g | tail -1)
-      spread=$(calc "($hi - $lo) / 2")
-    fi
-    err=$(mean "${u[@]}")
-    err=$(calc "if ($spread > $err) $spread else $err")
-    key=$(printf '%.0f ± %.0f' "$(mean "${d[@]}")" "$err")
-    ms=$(printf '%.1f' "$(calc "1000 * ($(mean "${t[@]}") - $(mean $(for ((r = 1; r <= rounds; r++)); do echo "${cputime[$r,0]}"; done))) / $keys")")
+    printf ' │ %18s %12s\n' "—" "—"
+    continue
   fi
-  cpu_col=n/a
-  [ $cpu_energy = 1 ] && cpu_col=$(printf '%.1f' "$(mean "${p[@]}")")
-  printf '%-36s %11.1f %11s %8.1f │ %20s %16s\n' "${labels[$c]}" "$(mean "${g[@]}")" "$cpu_col" "$(mean "${t[@]}")" "$key" "$ms"
+  d=() u=()
+  for ((r = 1; r <= rounds; r++)); do
+    d+=("$(calc "1000 * (${total[$r,$c]} - ${total[$r,0]}) / $keys")")
+    u+=("$(calc "1000 * (${total_err[$r,$c]} + ${total_err[$r,0]}) / $keys")")
+  done
+  spread=0
+  if [ "$rounds" -gt 1 ]; then
+    lo=$(printf '%s\n' "${d[@]}" | sort -g | head -1) hi=$(printf '%s\n' "${d[@]}" | sort -g | tail -1)
+    spread=$(calc "($hi - $lo) / 2")
+  fi
+  e=$(mean "${u[@]}")
+  e=$(calc "if ($spread > $e) $spread else $e")
+  ms=$(calc "1000 * ($(over_rounds cputime "$c") - $(over_rounds cputime 0)) / $keys")
+  printf ' │ %18s %12.1f\n' "$(printf '%.0f ± %.0f' "$(mean "${d[@]}")" "$e")" "$ms"
 done
-[ ${#counters[@]} -eq 0 ] && [ ${#samplers[@]} -eq 0 ] && echo "No GPU power sensor found."
+echo
+echo "mJ/key over Rime: (gpu + pkg) above idle, minus Rime alone's, per key. pkg holds integrated GPUs and NPUs;"
+echo "NPU ms is the NPU's busy time per run (intel_vpu), which shows whether it did the work."
+[ ${#counters[@]} -eq 0 ] && [ ${#samplers[@]} -eq 0 ] && echo "No discrete GPU power sensor found."
 exit 0
