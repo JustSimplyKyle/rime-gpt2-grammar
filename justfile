@@ -6,6 +6,8 @@
 #           bopomofo (Dachen keys), pinyin, terra. compare also takes the schema's raw input (uo32S_41lo12…)
 #   before  text written before the input, the model's left context
 #   top     sentences listed by compare
+#   limit, pace, rounds, ggml_backends   for energy: sentences typed, ms between keys, repetitions (order
+#           alternating, to cancel drift), extra ggml backend libraries
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -13,6 +15,10 @@ schema := "chasew"
 format := "chasew-fuzzy"
 before := ""
 top := "5"
+limit := "30"
+pace := "150"
+rounds := "1"
+ggml_backends := ""
 chasew := env("CHASEW_DIR", home_directory() / "black-don-os/modules/core/chasew")
 
 # chasew is not in nixpkgs' rime-data: its sources come from black-don-os.
@@ -62,6 +68,47 @@ score +sentences:
     @{{ snapshot }}
     @model=$(nix build --no-link --print-out-paths .#rime-data 2> >({{ quiet }}))/share/rime-data/pk/sentence.bin; \
       printf '%s\n' "$@" | nix run .#pkscore -- "$model" {{ quote(before) }} 2> >({{ quiet }})
+
+# The ggml devices llama.cpp can use here (names for pk_rerank/device)
+devices:
+    @{{ snapshot }}
+    @nix run .#pkscore -- --devices 2> >({{ quiet }})
+
+# llama.cpp on DEVICE against Project Key's CPU code: score differences and timing for FILE's sentences
+parity device="auto" file="tools/parity.txt":
+    @{{ snapshot }}
+    @pk=$(nix build --no-link --print-out-paths .#rime-data 2> >({{ quiet }}))/share/rime-data/pk; \
+      nix run .#pkscore -- --check "$pk/sentence.bin" "$pk/sentence.gguf" --device {{ device }} --repeat 10 \
+        {{ quote(before) }} < {{ quote(file) }} 2> >({{ quiet }})
+
+# Per-key latency and CPU time while typing LIMIT dev sentences: Project Key's CPU code vs llama.cpp on DEVICE
+bench-backends device="auto" limit="300":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ snapshot }}
+    mkdir -p out
+    replay=$(nix build --no-link --print-out-paths .#replay 2> >({{ quiet }}))/bin/pk-replay-rime
+    for backend in projectkey llama; do
+      printf 'patch:\n  __include: pk_rerank:/patch\n  pk_rerank/backend: %s\n  pk_rerank/device: %s\n' \
+        "$backend" {{ device }} > out/bench-$backend.custom.yaml
+      /run/current-system/sw/bin/time -f "$backend: %U s user + %S s system CPU, %e s wall" \
+        "$replay" --schema {{ schema }} --format {{ format }} {{ data }} --set dev --keys --limit {{ limit }} \
+          --custom out/bench-$backend.custom.yaml > out/bench-$backend.jsonl 2> >(grep -E ' s wall|pk_rerank' >&2)
+      python3 tools/tune.py out/bench-$backend.jsonl --weights 8 --margins 0 --gaps 0 --top 1 | grep -E 'rerank w|added'
+    done
+
+# ENTRY: projectkey, llama (device auto) or llama:DEVICE (see `just devices`), e.g.
+#   just energy projectkey llama:Vulkan0 llama:CPU
+# Typing `limit` dev sentences a key every `pace` ms, `rounds` times. CPU package energy (which holds integrated GPUs and NPUs)
+# needs perf access to RAPL: sudo sysctl kernel.perf_event_paranoid=0. ggml_backends=/a.so:/b.so adds backends.
+# Energy and CPU time per key of each ENTRY above Rime alone, typing at a human pace
+energy *entries="projectkey llama":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ snapshot }}
+    replay=$(nix build --no-link --print-out-paths .#replay 2> >({{ quiet }}))/bin/pk-replay-rime
+    ROUNDS={{ rounds }} GGML_BACKENDS={{ quote(ggml_backends) }} nix shell nixpkgs#perf nixpkgs#bc -c tools/energy.sh "$replay" \
+      {{ schema }} {{ format }} {{ limit }} {{ pace }} {{ entries }} -- {{ data }}
 
 # Replay a test set through the schema into out/, then tune. set=dev to tune; set=fair only to report chosen settings
 replay set="dev" *args:

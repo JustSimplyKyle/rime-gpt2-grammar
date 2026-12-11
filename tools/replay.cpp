@@ -16,6 +16,8 @@
 //
 // --compare reads hand-typed bopomofo (or, on a line without bopomofo, the schema's raw input) from stdin instead of test sets and prints, for each line, Rime's own
 // sentence order beside the reranked one, the menu as shown and the time per composition with and without.
+// --pace MS types each row's keys MS apart with reranking on and prints only the key count: the workload of
+// tools/energy.sh.
 // --plain leaves pk_debug off: the menu as a user sees it (tools/tune.py needs the debug comments).
 // --keys also times each syllable as it is added (the composition after every key), with reranking off and
 // on, into "keys_off_ms"/"keys_on_ms".
@@ -31,6 +33,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -377,6 +380,7 @@ int Compare(RimeApi* api, RimeSessionId session, const std::string& format, size
 int main(int argc, char** argv) {
   std::string shared, user, schema, format;
   bool keys = false, plain = false, compare = false;
+  long pace = -1;  // --pace MS: type each row's keys MS apart, reranking on, and record nothing
   size_t top = 5;
   long limit = -1;
   std::vector<std::string> files;
@@ -389,6 +393,7 @@ int main(int argc, char** argv) {
     else if (a == "--limit" && i + 1 < argc) limit = std::stol(argv[++i]);
     else if (a == "--keys") keys = true;
     else if (a == "--compare") compare = true;
+    else if (a == "--pace" && i + 1 < argc) pace = std::stol(argv[++i]);
     else if (a == "--top" && i + 1 < argc) top = std::stoul(argv[++i]);
     else if (a == "--plain") plain = true;  // the menu as a user sees it: no debug comments, extra sentences hidden
     else files.push_back(a);
@@ -431,7 +436,7 @@ int main(int argc, char** argv) {
     return status;
   }
 
-  long rows = 0, skipped = 0;
+  long rows = 0, skipped = 0, paced_keys = 0;
   for (const std::string& file : files) {
     std::ifstream in(file);
     std::string line;
@@ -469,6 +474,16 @@ int main(int argc, char** argv) {
       api->clear_composition(session);
       api->set_property(session, "pk_before", before.c_str());
       api->set_property(session, "pk_rerank", "1");
+      if (pace >= 0) {  // as typed: one composition per key, MS apart (an energy measurement's workload)
+        api->set_property(session, "pk_debug", "0");
+        for (size_t i = 0; i < spelling.syllables.size(); i++) {
+          Compose(api, session, Join(spelling, i + 1));
+          std::this_thread::sleep_for(std::chrono::milliseconds(pace));
+          paced_keys++;
+        }
+        rows++;
+        continue;
+      }
       double ms = Compose(api, session, input);
       std::vector<Candidate> menu = Menu(api, session, 30);
 
@@ -502,6 +517,7 @@ int main(int argc, char** argv) {
       if (rows % 100 == 0) std::fprintf(stderr, "%ld rows\n", rows);
     }
   }
+  if (pace >= 0) std::printf("{\"paced_keys\":%ld,\"pace_ms\":%ld}\n", paced_keys, pace);
   std::fprintf(stderr, "%ld rows, %ld skipped (bopomofo not one syllable per character, or not spellable)\n", rows, skipped);
   api->destroy_session(session);
   api->finalize();

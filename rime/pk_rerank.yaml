@@ -27,6 +27,17 @@ patch:
   engine/filters/@before 0: lua_filter@*pk_rerank@pk_rerank
 
   pk_rerank:
+    # llama: llama.cpp (pk/sentence.gguf) on `device`, a ggml device name (Vulkan0, SYCL0, CUDA0, CPU…;
+    # `pkscore --devices` lists them) or auto: the first GPU, else the first integrated GPU. Which devices exist
+    # depends on the llama.cpp build; ggml_backends loads more backend libraries.
+    # projectkey: Project Key's own CPU code (pk/sentence.bin). The llama backend falls back to it when it cannot
+    # open the model or finds no device (auto without a GPU): on a CPU it is the faster of the two.
+    # On an RX 7900 XT (chasew, 300 sentences typed key by key): same accuracy, 3.0 vs 3.3 ms per key at P50,
+    # 7.2 vs 5.7 ms at P95, and 27 s of CPU time instead of 205 s.
+    backend: llama
+    device: auto
+    gguf: pk/sentence.gguf
+    ggml_backends: []
     model: pk/sentence.bin
     library: lua/pksentence.so
     weight: 8.0

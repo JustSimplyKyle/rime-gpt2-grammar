@@ -21,9 +21,13 @@ endif()
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 
-# Project Key's model plus the C ABI, linked into everything below.
+# The C ABI and its backends, linked into everything below:
+#   projectkey  Project Key's own CPU code on the PKSM file (always)
+#   llama       llama.cpp on the GGUF (tools/pksm2gguf.py), when llama.cpp is found: any ggml device
+option(PK_WITH_LLAMA "Build the llama.cpp backend" ON)
 add_library(pksentence_core STATIC
   native/pksentence.cpp
+  native/projectkey_scorer.cpp
   "${PROJECT_KEY_SRC}/core/engine/SentenceModel.cpp"
   "${MCBOPOMOFO_SRC}/Source/Engine/MemoryMappedFile.cpp")
 target_include_directories(pksentence_core
@@ -31,6 +35,20 @@ target_include_directories(pksentence_core
   PRIVATE "${PROJECT_KEY_SRC}/core/engine" "${MCBOPOMOFO_SRC}/Source/Engine")
 target_link_libraries(pksentence_core PUBLIC Threads::Threads)
 set_target_properties(pksentence_core PROPERTIES CXX_VISIBILITY_PRESET hidden)
+if(PK_WITH_LLAMA)
+  pkg_check_modules(LLAMA IMPORTED_TARGET llama)
+  if(LLAMA_FOUND)
+    target_sources(pksentence_core PRIVATE native/llama_scorer.cpp)
+    target_compile_definitions(pksentence_core PUBLIC PK_WITH_LLAMA)
+    target_link_libraries(pksentence_core PUBLIC PkgConfig::LLAMA)
+    # The normalizer over the vocabulary is a loop of exp: let it vectorize. Not -ffinite-math-only: the
+    # result vector marks unscored sentences with NaN.
+    set_source_files_properties(native/llama_scorer.cpp PROPERTIES COMPILE_OPTIONS "-O3;-fno-math-errno;-fno-trapping-math")
+    message(STATUS "pksentence: llama.cpp backend ${LLAMA_VERSION}")
+  else()
+    message(STATUS "pksentence: llama.cpp not found, Project Key backend only")
+  endif()
+endif()
 
 # The Lua C module librime-lua loads (package.loadlib). Built against Lua 5.2 like nixpkgs' librime-lua,
 # and linked to liblua.so.5.2 by soname, so inside librime it binds to the Lua librime already loaded.

@@ -57,6 +57,51 @@ Not every schema fits the defaults:
 Without nix: run `cmake --install` into a prefix, then copy `share/rime-data/{lua,pk,pk_rerank.yaml}` into your Rime
 user directory, along with the model from Project Key's `models-2026-12-10` release.
 
+## Backends: Project Key's CPU code or llama.cpp
+
+`pk_rerank/backend` chooses what runs the model:
+
+- **`llama`** (default): llama.cpp on `pk/sentence.gguf`, converted from `sentence.bin` at build time by
+  [`tools/pksm2gguf.py`](tools/pksm2gguf.py) (llama.cpp's `gpt2` architecture, F16).
+  - **Device:** `pk_rerank/device` is a ggml device name (`just devices` lists them: `Vulkan0`, `SYCL0`, `CUDA0`,
+    an OpenVINO NPU, `CPU`…) or `auto`, the first GPU or integrated GPU. Without one it falls back to
+    `projectkey`, which is faster on a CPU.
+  - **Which devices exist:** that depends on the llama.cpp build. `packages.pksentence` uses nixpkgs'
+    `llama-cpp-vulkan`. `mkPksentence (pkgs.llama-cpp.override { syclSupport = true; })` (or `cudaSupport`,
+    `rocmSupport`…) builds another; `pk_rerank/ggml_backends` loads separately built `libggml-*.so` backends.
+- **`projectkey`:** Project Key's own CPU code on `pk/sentence.bin`, and the fallback whenever llama.cpp cannot open
+  the model or the device.
+
+**How the llama backend scores:** each call scores all sentences in one `llama_decode`.
+- **Tree batch:** the sentences, with the text before them, form a prefix trie. Each trie node is one token, at its
+  depth as position, in every sequence whose sentence passes through it. llama.cpp's unified KV cache then computes
+  shared prefixes once.
+- **Prefix cache:** the shared start (`[CLS]`, the text before) stays in the KV cache between calls.
+- **Shared tokens:** where every sentence continues with the same token, no logits are taken; that part is the same
+  for every sentence, so it can't change the ranking.
+
+**Measured on an RX 7900 XT and an i7-13700KF** (chasew, fuzzy input):
+
+| | Project Key CPU | llama.cpp, Vulkan |
+|---|---|---|
+| first choice (1,038 dev sentences) | 66.2% | 66.2% (all 1,038 identical) |
+| score differences vs Project Key | — | ≤ 0.044 log10 (F16) |
+| added per key, P50 / P95 (back to back) | 3.4 / 6.0 ms | 3.1 / 7.4 ms |
+| CPU time per key, typing at 150 ms a key | 78 ms | 6 ms |
+| energy per key above Rime alone (GPU + CPU package) | 0.73 ± 0.48 J | 0.72 ± 0.60 J |
+
+- **Energy:** equal within the error. Vulkan moves the work from the CPU to the GPU rather than saving any.
+- **Why the GPU isn't faster:** for a 30M-parameter model, ggml-vulkan's matrix multiplies run at a few percent of
+  the card's peak (too few tokens to fill it).
+- **CPU time:** Project Key's thread pool burns about 25× more CPU time than the work needs.
+- **Integrated GPUs and NPUs** wake more cheaply than a desktop card, but this machine has neither;
+  `just energy llama:<device>` measures them on yours.
+
+`just parity DEVICE` checks a device's scores against Project Key's. `just bench-backends DEVICE` gives latency.
+`just energy ENTRY…` reports energy and CPU time per key against Rime alone. For CPU package energy it needs
+`sudo sysctl kernel.perf_event_paranoid=0`; it measures each run against idle windows next to it, with `rounds=N`
+repetitions. `PK_PROFILE=1` prints each decode's timing.
+
 ## Results
 
 Whole-sentence accuracy: the first candidate equals the sentence. Weight 8 was chosen on the dev sets
@@ -109,7 +154,10 @@ just replay dev    # or bench, eval-all, check, redeploy
 
 | path | |
 |---|---|
-| `native/pksentence.{h,cpp}` | C ABI around Project Key's `SentenceModel` (`pk_load`, `pk_score`, `pk_trim`) |
+| `native/pksentence.{h,cpp}` | C ABI (`pk_open`, `pk_score`, `pk_trim`, `pk_devices`) over the backends in `native/scorer.h` |
+| `native/projectkey_scorer.cpp`, `native/llama_scorer.cpp` | the backends: Project Key's `SentenceModel`; llama.cpp |
+| `tools/pksm2gguf.py` | `sentence.bin` → `sentence.gguf` |
+| `tools/energy.sh` | energy and CPU time per key, behind `just energy` |
 | `native/lua_pksentence.c` | Lua 5.2 module `pksentence.so` (librime-lua loads it with `package.loadlib`) |
 | `native/pkscore.cpp` | CLI: score sentences from stdin |
 | `rime/lua/pk_rerank.lua`, `rime/pk_rerank.yaml` | the filter and the patch schemas include |

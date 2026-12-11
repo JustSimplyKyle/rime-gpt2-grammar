@@ -5,7 +5,12 @@
 --   translator/max_sentences: 10          -- librime >= 1.17: several sentence candidates to choose from
 --   engine/filters: lua_filter@*pk_rerank@pk_rerank
 --   pk_rerank:
+--     backend: llama           -- llama: llama.cpp on `gguf`, on `device`; projectkey: Project Key's CPU code on `model`
 --     model: pk/sentence.bin   -- relative paths are looked up in the user, then the shared data directory
+--     gguf: pk/sentence.gguf
+--     device: auto             -- llama: a ggml device (Vulkan0, SYCL0, CUDA0, CPU…; pkscore --devices) or auto
+--                              -- (first GPU or integrated GPU; none: falls back to projectkey)
+--     ggml_backends: []        -- llama: more ggml backend libraries to load (libggml-openvino.so…)
 --     library: lua/pksentence.so
 --     weight: 8.0              -- how much log10 P(sentence) adds to the sentence's own log10 weight
 --     margin: 0.0              -- how far (fused, log10) a sentence must beat Rime's first one to replace it
@@ -49,19 +54,15 @@ local function resolve(path)
   return nil
 end
 
-local function load_model(library, model_path)
-  local key = library .. "\0" .. model_path
-  if shared.model and shared.key == key then
-    return shared.model
+-- The library, loaded once per process.
+local function load_library(library)
+  if shared.pk ~= nil then
+    return shared.pk or nil
   end
-  if shared.tried[key] then
-    return nil
-  end
-  shared.tried[key] = true
+  shared.pk = false
   local lib = resolve(library)
-  local file = resolve(model_path)
-  if not lib or not file then
-    log.error("pk_rerank: missing " .. (lib and model_path or library))
+  if not lib then
+    log.error("pk_rerank: missing " .. library)
     return nil
   end
   local open, err = package.loadlib(lib, "luaopen_pksentence")
@@ -69,14 +70,63 @@ local function load_model(library, model_path)
     log.error("pk_rerank: " .. tostring(err))
     return nil
   end
-  local pk = open()
-  local model, why = pk.load(file)
-  if not model then
-    log.error("pk_rerank: " .. tostring(why))
+  shared.pk = open()
+  return shared.pk
+end
+
+-- opts: library, backend ("projectkey" or "llama"), model (PKSM), gguf, device, ggml_backends (paths).
+-- The llama backend falls back to Project Key's when it cannot open the GGUF or the device.
+local function load_model(opts)
+  local key = table.concat({ opts.library, opts.backend, opts.model, opts.gguf, opts.device,
+    table.concat(opts.ggml_backends, ";") }, "\0")
+  if shared.model and shared.key == key then
+    return shared.model
+  end
+  if shared.tried[key] then
     return nil
   end
+  shared.tried[key] = true
+  local pk = load_library(opts.library)
+  if not pk then
+    return nil
+  end
+  local model, why
+  if opts.backend == "llama" then
+    for _, path in ipairs(opts.ggml_backends) do
+      local full = resolve(path) or path
+      if not (pk.load_backend and pk.load_backend(full)) then
+        log.error("pk_rerank: cannot load ggml backend " .. path)
+      end
+    end
+    local gguf = resolve(opts.gguf)
+    if not gguf then
+      why = "missing " .. opts.gguf
+    elseif not pk.open then
+      why = "this pksentence.so has no llama backend"
+    else
+      model, why = pk.open(gguf, "llama", opts.device)
+    end
+    if not model then
+      log.error("pk_rerank: llama backend: " .. tostring(why) .. "; falling back to Project Key's CPU code")
+    end
+  elseif opts.backend ~= "projectkey" then
+    log.error("pk_rerank: unknown backend " .. tostring(opts.backend) .. "; using projectkey")
+  end
+  if not model then
+    local file = resolve(opts.model)
+    if not file then
+      log.error("pk_rerank: missing " .. opts.model)
+      return nil
+    end
+    model, why = (pk.open and pk.open(file, "projectkey")) or pk.load(file)
+    if not model then
+      log.error("pk_rerank: " .. tostring(why))
+      return nil
+    end
+  end
   shared.model, shared.key = model, key
-  log.info("pk_rerank: loaded " .. file .. " (context " .. model:context() .. ")")
+  local what = model.describe and model:describe() or "Project Key CPU"
+  log.info("pk_rerank: " .. what .. " (context " .. model:context() .. ")")
   return model
 end
 
@@ -132,9 +182,24 @@ function M.init(env)
       log.error("pk_rerank: cannot load opencc config " .. cc)
     end
   end
-  local library = config:get_string(ns .. "/library") or "lua/pksentence.so"
-  local model_path = config:get_string(ns .. "/model") or "pk/sentence.bin"
-  env.model = load_model(library, model_path)
+  local extra = {}
+  local list = config:get_list(ns .. "/ggml_backends")
+  if list then
+    for i = 0, list.size - 1 do
+      local item = list:get_value_at(i)
+      if item then
+        table.insert(extra, item.value)
+      end
+    end
+  end
+  env.model = load_model({
+    library = config:get_string(ns .. "/library") or "lua/pksentence.so",
+    backend = config:get_string(ns .. "/backend") or "llama",
+    model = config:get_string(ns .. "/model") or "pk/sentence.bin",
+    gguf = config:get_string(ns .. "/gguf") or "pk/sentence.gguf",
+    device = config:get_string(ns .. "/device") or "auto",
+    ggml_backends = extra,
+  })
   -- Between compositions the cache keeps only what the last call read.
   env.commit_notifier = env.engine.context.commit_notifier:connect(function()
     if env.model then

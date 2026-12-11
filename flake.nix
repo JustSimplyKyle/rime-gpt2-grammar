@@ -70,47 +70,79 @@
               ./CMakeLists.txt
               ./native
               ./tools/replay.cpp
+              ./tools/pksm2gguf.py
               ./rime
             ];
           };
 
-          pksentence = pkgs.stdenv.mkDerivation {
-            pname = "pksentence";
-            version = "0.1.0";
-            inherit src;
-            nativeBuildInputs = [
-              pkgs.cmake
-              pkgs.pkg-config
-            ];
-            buildInputs = [
-              lua
-              pkgs.librime
-            ];
-            cmakeFlags = [
-              "-DPROJECT_KEY_SRC=${project-key}"
-              "-DMCBOPOMOFO_SRC=${mcbopomofo}"
-            ];
-            meta = {
-              description = "Project Key's sentence model as a C library, a Lua module for librime-lua and tools";
-              license = lib.licenses.mit;
-              platforms = lib.platforms.linux;
-            };
-          };
+          # The model as a llama.cpp GGUF (gpt2 architecture), converted from sentence.bin at build time.
+          sentenceGguf =
+            pkgs.runCommand "sentence.gguf"
+              {
+                nativeBuildInputs = [
+                  (pkgs.python3.withPackages (ps: [
+                    ps.gguf
+                    ps.numpy
+                  ]))
+                ];
+              }
+              ''
+                python3 -I ${./tools/pksm2gguf.py} ${sentenceModel} $out
+              '';
 
-          # What fcitx5-rime's (or ibus-rime's) rimeDataPkgs takes: the filter, the Lua module, the model, the
-          # patch any schema includes (pk_rerank.yaml) and OpenCC's Simplified → Traditional configs under
-          # opencc/pk/ for schemas with Simplified dictionaries. The per-schema examples stay out of
-          # share/rime-data, so they cannot collide with a schema's own <schema>.custom.yaml.
-          rime-data = pkgs.runCommand "rime-pk-rerank-data" { } ''
-            mkdir -p $out/share/rime-data/{lua,pk,opencc} $out/share/rime-pk-rerank
-            ln -s ${pksentence}/share/rime-data/lua/pksentence.so $out/share/rime-data/lua/pksentence.so
-            cp ${./rime/lua/pk_rerank.lua} $out/share/rime-data/lua/pk_rerank.lua
-            cp ${./rime/pk_rerank.yaml} $out/share/rime-data/pk_rerank.yaml
-            ln -s ${sentenceModel} $out/share/rime-data/pk/sentence.bin
-            ln -s ${modelsNotice} $out/share/rime-data/pk/MODELS-NOTICE.txt
-            ln -s ${pkgs.opencc}/share/opencc $out/share/rime-data/opencc/pk
-            cp -r ${./rime/examples} $out/share/rime-pk-rerank/examples
-          '';
+          # pksentence against one llama.cpp build: llama.cpp loads its ggml backends (libggml-*.so) at run
+          # time, so the build decides which devices there are. Vulkan by default: AMD, Intel and NVIDIA GPUs.
+          # For others: mkPksentence (pkgs.llama-cpp.override { syclSupport = true; }) — or cudaSupport,
+          # rocmSupport, openclSupport; OpenVINO through cmakeFlags (GGML_OPENVINO). llama-cpp = null builds
+          # the Project Key CPU backend only.
+          mkPksentence =
+            llama-cpp:
+            pkgs.stdenv.mkDerivation {
+              pname = "pksentence";
+              version = "0.2.0";
+              inherit src;
+              nativeBuildInputs = [
+                pkgs.cmake
+                pkgs.pkg-config
+              ];
+              buildInputs = [
+                lua
+                pkgs.librime
+              ]
+              ++ lib.optional (llama-cpp != null) llama-cpp;
+              cmakeFlags = [
+                "-DPROJECT_KEY_SRC=${project-key}"
+                "-DMCBOPOMOFO_SRC=${mcbopomofo}"
+                (lib.cmakeBool "PK_WITH_LLAMA" (llama-cpp != null))
+              ];
+              meta = {
+                description = "Project Key's sentence model as a C library (Project Key CPU or llama.cpp backend), a Lua module for librime-lua and tools";
+                license = lib.licenses.mit;
+                platforms = lib.platforms.linux;
+              };
+            };
+
+          # What fcitx5-rime's (or ibus-rime's) rimeDataPkgs takes: the filter, the Lua module, the model (PKSM for
+          # the Project Key backend, GGUF for llama.cpp), the patch any schema includes (pk_rerank.yaml) and
+          # OpenCC's Simplified → Traditional configs under opencc/pk/ for schemas with Simplified dictionaries.
+          # The per-schema examples stay out of share/rime-data, so they cannot collide with a schema's own
+          # <schema>.custom.yaml.
+          mkRimeData =
+            pksentence:
+            pkgs.runCommand "rime-pk-rerank-data" { } ''
+              mkdir -p $out/share/rime-data/{lua,pk,opencc} $out/share/rime-pk-rerank
+              ln -s ${pksentence}/share/rime-data/lua/pksentence.so $out/share/rime-data/lua/pksentence.so
+              cp ${./rime/lua/pk_rerank.lua} $out/share/rime-data/lua/pk_rerank.lua
+              cp ${./rime/pk_rerank.yaml} $out/share/rime-data/pk_rerank.yaml
+              ln -s ${sentenceModel} $out/share/rime-data/pk/sentence.bin
+              ln -s ${sentenceGguf} $out/share/rime-data/pk/sentence.gguf
+              ln -s ${modelsNotice} $out/share/rime-data/pk/MODELS-NOTICE.txt
+              ln -s ${pkgs.opencc}/share/opencc $out/share/rime-data/opencc/pk
+              cp -r ${./rime/examples} $out/share/rime-pk-rerank/examples
+            '';
+
+          pksentence = mkPksentence pkgs.llama-cpp-vulkan;
+          rime-data = mkRimeData pksentence;
 
           # pk-replay-rime --schema ID --format FORMAT [--data DIR]… [--custom FILE] [--set dev|fair] [--keys] [--limit N]
           # Builds a shared data directory from nixpkgs' rime-data, octagram's zh-hant data, each --data DIR
@@ -174,7 +206,11 @@
         in
         {
           inherit pksentence rime-data replay;
+          sentence-gguf = sentenceGguf;
           default = rime-data;
+          # Project Key's CPU code only, without llama.cpp.
+          pksentence-cpu-only = mkPksentence null;
+          rime-data-cpu-only = mkRimeData (mkPksentence null);
         }
       );
 

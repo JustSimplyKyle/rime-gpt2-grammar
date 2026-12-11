@@ -3,14 +3,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "SentenceModel.h"
+#include "scorer.h"
 
 namespace {
 
@@ -65,8 +69,8 @@ bool IsSoft(uint32_t c) {
 }  // namespace
 
 struct pk_model {
-  ProjectKey::SentenceModel model;
-  ProjectKey::SentenceModel::Cache cache;
+  std::unique_ptr<pk::Scorer> scorer;
+  std::string description;
   std::mutex lock;
 
   // The text before as tokens, sentence breaks as [SEP][CLS] (Composer::walk).
@@ -88,37 +92,85 @@ struct pk_model {
     std::vector<uint32_t> tokens;  // still backwards
     for (uint32_t c : kept) {
       if (c == kBreak) {
-        tokens.push_back(ProjectKey::SentenceModel::kStartToken);
-        tokens.push_back(ProjectKey::SentenceModel::kEndToken);
+        tokens.push_back(pk::kStartToken);
+        tokens.push_back(pk::kEndToken);
         continue;
       }
-      std::optional<std::vector<uint32_t>> token = model.encode({c});
+      std::optional<uint32_t> token = scorer->token(c);
       if (!token) break;
-      tokens.push_back((*token)[0]);
+      tokens.push_back(*token);
     }
     std::reverse(tokens.begin(), tokens.end());
     // A break with nothing before it says nothing.
-    while (tokens.size() >= 2 && tokens[0] == ProjectKey::SentenceModel::kEndToken) tokens.erase(tokens.begin(), tokens.begin() + 2);
+    while (tokens.size() >= 2 && tokens[0] == pk::kEndToken) tokens.erase(tokens.begin(), tokens.begin() + 2);
+    return tokens;
+  }
+
+  std::optional<std::vector<uint32_t>> Encode(const char* text) const {
+    std::vector<uint32_t> tokens;
+    for (uint32_t c : CodePoints(text)) {
+      std::optional<uint32_t> token = scorer->token(c);
+      if (!token) return std::nullopt;
+      tokens.push_back(*token);
+    }
     return tokens;
   }
 };
 
+namespace {
+
+bool IsGguf(const char* path) {
+  char magic[4] = {0};
+  std::ifstream in(path, std::ios::binary);
+  return in.read(magic, 4) && std::memcmp(magic, "GGUF", 4) == 0;
+}
+
+void SetError(char* error, size_t size, const std::string& message) {
+  if (error && size) std::snprintf(error, size, "%s", message.c_str());
+}
+
+}  // namespace
+
 extern "C" {
 
-pk_model* pk_load(const char* path) {
-  if (!path) return nullptr;
-  auto* m = new (std::nothrow) pk_model;
-  if (!m) return nullptr;
-  if (!m->model.load(path)) {
-    delete m;
+pk_model* pk_open(const char* backend, const char* path, const char* device, char* error, size_t error_size) {
+  if (!path) {
+    SetError(error, error_size, "no model path");
     return nullptr;
   }
+  std::string which = backend ? backend : "";
+  if (which.empty()) which = IsGguf(path) ? "llama" : "projectkey";
+  std::string why;
+  std::unique_ptr<pk::Scorer> scorer;
+  if (which == "projectkey") {
+    scorer = pk::MakeProjectKeyScorer(path, &why);
+  } else if (which == "llama") {
+#ifdef PK_WITH_LLAMA
+    scorer = pk::MakeLlamaScorer(path, device ? device : "auto", &why);
+#else
+    why = "built without llama.cpp";
+#endif
+  } else {
+    why = "unknown backend " + which + " (projectkey or llama)";
+  }
+  if (!scorer) {
+    SetError(error, error_size, why);
+    return nullptr;
+  }
+  auto* m = new (std::nothrow) pk_model;
+  if (!m) return nullptr;
+  m->description = scorer->describe();
+  m->scorer = std::move(scorer);
   return m;
 }
 
+pk_model* pk_load(const char* path) { return pk_open(nullptr, path, nullptr, nullptr, 0); }
+
 void pk_free(pk_model* model) { delete model; }
 
-int pk_context(const pk_model* model) { return model ? model->model.context() : 0; }
+int pk_context(const pk_model* model) { return model ? model->scorer->context() : 0; }
+
+const char* pk_describe(const pk_model* model) { return model ? model->description.c_str() : ""; }
 
 int pk_score(pk_model* model, const char* before, const char* const* sentences, size_t n, double* out) {
   if (!model || (n > 0 && (!sentences || !out))) return -1;
@@ -131,7 +183,7 @@ int pk_score(pk_model* model, const char* before, const char* const* sentences, 
   for (size_t i = 0; i < n; i++) {
     out[i] = kNaN;
     if (!sentences[i] || !*sentences[i]) continue;
-    std::optional<std::vector<uint32_t>> tokens = model->model.encode(CodePoints(sentences[i]));
+    std::optional<std::vector<uint32_t>> tokens = model->Encode(sentences[i]);
     if (!tokens || tokens->empty()) continue;
     longest = std::max(longest, tokens->size());
     encoded.push_back(std::move(*tokens));
@@ -143,7 +195,7 @@ int pk_score(pk_model* model, const char* before, const char* const* sentences, 
   // cached prefix stays the same while the composition grows.
   std::vector<uint32_t> prefix = model->Before(before);
   if (!prefix.empty()) {
-    const size_t room = static_cast<size_t>(std::max(0, model->model.context() - 1 - static_cast<int>(longest)));
+    const size_t room = static_cast<size_t>(std::max(0, model->scorer->context() - 1 - static_cast<int>(longest)));
     size_t start = prefix.size() > room ? prefix.size() - room : 0;
     start = std::min(prefix.size(), (start + kBeforeStep - 1) / kBeforeStep * kBeforeStep);
     if (start < prefix.size()) {
@@ -153,7 +205,7 @@ int pk_score(pk_model* model, const char* before, const char* const* sentences, 
     }
   }
 
-  std::vector<double> lm = model->model.log10Probabilities(encoded, model->cache);
+  std::vector<double> lm = model->scorer->score(encoded);
   for (size_t j = 0; j < index.size(); j++) out[index[j]] = lm[j];
   return static_cast<int>(index.size());
 }
@@ -161,7 +213,27 @@ int pk_score(pk_model* model, const char* before, const char* const* sentences, 
 void pk_trim(pk_model* model) {
   if (!model) return;
   std::lock_guard<std::mutex> guard(model->lock);
-  model->cache.trim();
+  model->scorer->trim();
+}
+
+int pk_devices(char* buffer, size_t size) {
+#ifdef PK_WITH_LLAMA
+  const std::string text = pk::LlamaDevices();
+  if (buffer && size) std::snprintf(buffer, size, "%s", text.c_str());
+  return static_cast<int>(text.size());
+#else
+  (void)buffer, (void)size;
+  return -1;
+#endif
+}
+
+int pk_load_backend(const char* path) {
+#ifdef PK_WITH_LLAMA
+  return path && pk::LoadGgmlBackend(path) ? 0 : -1;
+#else
+  (void)path;
+  return -1;
+#endif
 }
 
 }  // extern "C"
