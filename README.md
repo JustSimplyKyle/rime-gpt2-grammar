@@ -70,9 +70,22 @@ forbids tuning on it.
 | terra_pinyin (toned pinyin + octagram) | 59.7% | **76.1%** | 82.7% | 42.2% → 59.6% |
 | luna_pinyin (toneless pinyin + octagram) | 41.4% | **59.5%** | 64.9% | 22.5% → 40.8% |
 
-- **luna/terra/bopomofo orthography:** their dictionaries use OpenCC-standard forms (喫, 着, 裏), not the test
-  sets' Taiwan forms, which lowers their absolute numbers. Scoring after a `t2tw` conversion did worse (−2 points),
-  so it isn't the default.
+- **Compare dictionaries, not schemas:** chasew leads because of its dictionary (McBopomofo + essay, in Taiwan
+  forms), not its keyboard. Swapping dictionaries on dev (reranked accuracy):
+
+  | input \ dictionary | terra_pinyin | McBopomofo (chasew_ext) |
+  |---|---|---|
+  | bopomofo (every distinction typed) | 59.9% | **72.1%** |
+  | chasew (ㄓ/ㄗ, ㄔ/ㄘ, ㄕ/ㄙ, ㄖ/ㄋ merged) | 57.9% | 70.1% |
+
+  - **Merged keys:** chasew's merged keys cost 2 points.
+  - **Dictionary:** worth 12. About 8.5 of those are spelling forms: terra/luna write 喫, 裏, 牀, 麪, 纔 where the
+    test sets have 吃, 裡, 床, 麵, 才. With both sides normalized by OpenCC `t2tw`, bopomofo + terra rises to
+    68.4% and McBopomofo to 73.4%.
+  - **The rest:** about 5 points of vocabulary and weights. The test sets also favour McBopomofo: Project Key is
+    built on its data, and both follow the MOE dictionary's readings.
+- **Scoring in Taiwan forms:** converting terra/luna candidates with `t2tw` before scoring did worse on exact
+  match (−2 points), so it isn't the default.
 - **Per-key latency:** reranking adds 3.6 ms at P50 and 6.4 ms at P95 per syllable (luna_pinyin; chasew: 3.1 / 7.8 ms).
 - **More sentences:** 20–50 raised the oracle but not accuracy, and hurt everyday sentences.
 
