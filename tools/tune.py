@@ -24,14 +24,18 @@ def load(path):
     with open(path, encoding="utf-8") as f:
         for line in f:
             row = json.loads(line)
-            sentences = []
-            for text, comment in row["menu"]:
+            sentences, slots = [], []
+            for k, (text, comment) in enumerate(row["menu"]):
                 m = PK.match(comment)
                 if m:
                     lm = None if m.group(3) == "-" else float(m.group(3))
                     sentences.append((int(m.group(1)), float(m.group(2)), lm, text))
+                    slots.append(k)
             sentences.sort()  # Rime's order
             row["sentences"] = sentences
+            # The filter reorders sentences among the menu slots they hold; what comes first is the first
+            # slot's candidate, or a sentence when the first slot is one of theirs.
+            row["first_is_sentence"] = bool(slots) and slots[0] == 0
             row["set"] = row["file"].rsplit("/", 1)[-1].removesuffix(".tsv")
             rows.append(row)
     return rows
@@ -39,7 +43,7 @@ def load(path):
 
 def first(row, weight, margin, gap):
     s = row["sentences"]
-    if not s:  # a phrase matched the whole input: Rime made no sentence
+    if not row["first_is_sentence"]:  # no sentence, or another candidate (a phrase covering the input) leads
         return row["menu"][0][0] if row["menu"] else ""
     if len(s) == 1 or any(lm is None for _, _, lm, _ in s):
         return s[0][3]
@@ -91,12 +95,12 @@ def main():
     print(line("baseline (octagram)", score(lambda r: first(r, 0, 0, 0))))
     oracle = defaultdict(int)
     for r in rows:
-        ok = any(t == r["sentence"] for *_, t in r["sentences"]) or (not r["sentences"] and r["menu"] and r["menu"][0][0] == r["sentence"])
+        ok = any(t == r["sentence"] for *_, t in r["sentences"]) or bool(r["menu"] and r["menu"][0][0] == r["sentence"])
         oracle["all"] += ok
         oracle[r["set"]] += ok
     print(line(f"oracle@{max(len(r['sentences']) for r in rows)}", oracle))
-    no_sentence = sum(1 for r in rows if not r["sentences"])
-    print(f"rows without sentence candidates (a phrase covered the input): {no_sentence}")
+    no_sentence = sum(1 for r in rows if not r["first_is_sentence"])
+    print(f"rows where no sentence comes first (a phrase covered the input, or no sentence): {no_sentence}")
     print()
 
     results = []

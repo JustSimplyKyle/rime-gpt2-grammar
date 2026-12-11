@@ -1,0 +1,37 @@
+# pk_rerank.yaml: rerank a schema's sentence candidates with Project Key's sentence model.
+#
+# Include it from any <schema_id>.custom.yaml:
+#
+#   patch:
+#     __include: pk_rerank:/patch
+#     # …the schema's other patches; a key set here after the include overrides the include's
+#
+# It suits schemas whose translator composes sentences (script_translator: luna_pinyin, terra_pinyin, bopomofo,
+# double pinyin, zhuyin…). Shape-based schemas (cangjie, array…) rarely make more than one sentence, so there is
+# little to rerank.
+#
+# Assumes the translator that composes sentences has the name_space `translator` (the default). For another,
+# e.g. `script_translator@pinyin`, set `pinyin/max_sentences` too.
+# Schemas whose dictionary is Simplified (e.g. rime-ice) set `pk_rerank/opencc: pk/s2twp.json`, because the
+# model reads Traditional (Taiwan) Chinese only.
+patch:
+  # librime >= 1.17: the beam search returns several sentence candidates instead of one. With an octagram
+  # `grammar:` it ranks them better still; without one it uses the dictionary weights.
+  translator/max_sentences: 10
+  # A sentence whose weight differs from the one before by more than this fraction is cut; the reranker
+  # can only pick among the sentences that survive.
+  translator/sentence_cutoff_threshold: 0.3
+
+  # First, so it reads the translator's text before simplifier filters convert it (it would read through
+  # them anyway, via each candidate's genuine one).
+  engine/filters/@before 0: lua_filter@*pk_rerank@pk_rerank
+
+  pk_rerank:
+    model: pk/sentence.bin
+    library: lua/pksentence.so
+    weight: 8.0
+    margin: 0.0
+    skip_gap: 0
+    max_candidates: 10
+    window: 20
+    opencc: ""

@@ -1,0 +1,13 @@
+# chasew.custom.yaml: chasew (black-don-os/modules/core/chasew) with pk_rerank.
+#
+# Rime reads only one chasew.custom.yaml, so this one also carries the schema's own key_binder patch:
+# put it in place of black-don-os/modules/core/chasew/chasew.custom.yaml.
+patch:
+  __include: pk_rerank:/patch
+
+  key_binder:
+    import_preset: default
+    bindings:
+      # - { accept: "Control+space", select: colemak, when: always}
+      - { accept: "Control+Shift_L", select: liur, when: always}
+      - { accept: "Control+Alt_L", select: iridium_bpmf, when: always}

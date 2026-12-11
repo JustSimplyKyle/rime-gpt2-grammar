@@ -1,8 +1,9 @@
 -- pk_rerank: reorders Rime's sentence candidates by Project Key's character-level GPT-2 sentence model.
 --
--- Schema (see chasew.custom.yaml):
+-- Works with any schema whose translator makes sentences (script_translator: pinyin, bopomofo, zhuyin…).
+-- The patch every schema can include is pk_rerank.yaml; its settings:
 --   translator/max_sentences: 10          -- librime >= 1.17: several sentence candidates to choose from
---   engine/filters: lua_filter@*pk_rerank@pk_rerank  -- before the simplifier filters, which change the text
+--   engine/filters: lua_filter@*pk_rerank@pk_rerank
 --   pk_rerank:
 --     model: pk/sentence.bin   -- relative paths are looked up in the user, then the shared data directory
 --     library: lua/pksentence.so
@@ -10,6 +11,9 @@
 --     margin: 0.0              -- how far (fused, log10) a sentence must beat Rime's first one to replace it
 --     skip_gap: 0              -- leave the order alone when Rime's first leads its second by this (log10); 0: never
 --     max_candidates: 10       -- sentences read at most
+--     window: 20               -- candidates read to find them; sentences are reordered among their own slots
+--     opencc: ""               -- e.g. pk/s2twp.json for schemas whose dictionary is Simplified: the model reads
+--                              -- Traditional (Taiwan) only. Text a simplifier filter made is read before it anyway.
 --
 -- Context properties (set by a front end or tools/replay.cpp through RimeSetProperty):
 --   pk_before  text written before the composition; when absent the commit history is used
@@ -118,6 +122,14 @@ function M.init(env)
   env.margin = number(config, ns .. "/margin", 0.0)
   env.skip_gap = number(config, ns .. "/skip_gap", 0)
   env.max_candidates = config:get_int(ns .. "/max_candidates") or 10
+  env.window = math.max(config:get_int(ns .. "/window") or 2 * env.max_candidates, env.max_candidates)
+  local cc = config:get_string(ns .. "/opencc")
+  if cc and cc ~= "" then
+    env.opencc = Opencc(cc)
+    if not env.opencc then
+      log.error("pk_rerank: cannot load opencc config " .. cc)
+    end
+  end
   local library = config:get_string(ns .. "/library") or "lua/pksentence.so"
   local model_path = config:get_string(ns .. "/model") or "pk/sentence.bin"
   env.model = load_model(library, model_path)
@@ -135,18 +147,18 @@ function M.fini(env)
   end
 end
 
--- Leading sentence candidates of the menu and the candidate that ended the run (nil if the input ran out).
-local function gather(input, limit)
-  local sentences, after = {}, nil
-  for cand in input:iter() do
-    if cand.type == "sentence" and #sentences < limit then
-      table.insert(sentences, cand)
-    else
-      after = cand
-      break
-    end
+-- The candidate a filter before this one (simplifier, uniquifier…) wrapped, which keeps the translator's type,
+-- text and weight.
+local function genuine(cand)
+  return cand:get_genuine() or cand
+end
+
+-- The text the model reads: the translator's, made Traditional when the dictionary is not.
+local function model_text(env, text)
+  if env.opencc and text ~= "" then
+    return env.opencc:convert(text) or text
   end
-  return sentences, after
+  return text
 end
 
 function M.func(input, env)
@@ -158,23 +170,40 @@ function M.func(input, env)
     return
   end
 
-  local sentences, after = gather(input, env.max_candidates)
+  -- The first `window` candidates, and the slots of the sentences among them.
+  local buffer, slots, sentences = {}, {}, {}
+  for cand in input:iter() do
+    table.insert(buffer, cand)
+    local g = genuine(cand)
+    if g.type == "sentence" and #sentences < env.max_candidates then
+      table.insert(slots, #buffer)
+      table.insert(sentences, cand)
+    end
+    if #buffer >= env.window then
+      break
+    end
+  end
+
   local debug = context:get_property("pk_debug") == "1"
-  if #sentences >= 1 then
+  if #sentences > 1 or (debug and #sentences == 1) then
     local weight = override(context, "pk_weight", env.weight)
     local margin = override(context, "pk_margin", env.margin)
     local skip_gap = override(context, "pk_skip_gap", env.skip_gap)
 
     local texts, rime = {}, {}
     for i, cand in ipairs(sentences) do
-      texts[i] = cand.text
-      local s = cand:to_sentence()
+      local g = genuine(cand)
+      texts[i] = model_text(env, g.text)
+      local s = g:to_sentence()
       rime[i] = s and s.weight / LN10 or 0
     end
     local gated = skip_gap > 0 and #sentences > 1 and rime[1] - rime[2] >= skip_gap
-    local lm = (#sentences > 1 or debug) and not gated and env.model:score(text_before(context), texts) or {}
+    local lm = {}
+    if not gated then
+      lm = env.model:score(model_text(env, text_before(context)), texts)
+    end
 
-    -- Fused score; a sentence the model cannot read keeps Rime's place and order.
+    -- Fused score; when the model cannot read every sentence, Rime's order stays.
     local fused, readable_count = {}, 0
     for i = 1, #sentences do
       if lm[i] then
@@ -182,7 +211,7 @@ function M.func(input, env)
         readable_count = readable_count + 1
       end
       if debug then
-        sentences[i].comment =
+        genuine(sentences[i]).comment = -- the genuine candidate: a shadow one shows its comment
           string.format("pk i=%d rime=%.4f lm=%s", i, rime[i], lm[i] and string.format("%.4f", lm[i]) or "-")
       end
     end
@@ -208,19 +237,14 @@ function M.func(input, env)
         end
         table.insert(order, 1, 1)
       end
-      local reordered = {}
       for k, i in ipairs(order) do
-        reordered[k] = sentences[i]
+        buffer[slots[k]] = sentences[i]
       end
-      sentences = reordered
     end
   end
 
-  for _, cand in ipairs(sentences) do
+  for _, cand in ipairs(buffer) do
     yield(cand)
-  end
-  if after then
-    yield(after)
   end
   for cand in input:iter() do
     yield(cand)

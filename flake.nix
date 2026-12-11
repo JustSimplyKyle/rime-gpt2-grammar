@@ -97,43 +97,52 @@
             };
           };
 
-          # What fcitx5-rime's rimeDataPkgs takes: the filter, the Lua module and the model.
-          # chasew.custom.yaml is not in share/rime-data, so it cannot collide with the schema's own copy.
+          # What fcitx5-rime's (or ibus-rime's) rimeDataPkgs takes: the filter, the Lua module, the model, the
+          # patch any schema includes (pk_rerank.yaml) and OpenCC's Simplified → Traditional configs under
+          # opencc/pk/ for schemas with Simplified dictionaries. The per-schema examples stay out of
+          # share/rime-data, so they cannot collide with a schema's own <schema>.custom.yaml.
           rime-data = pkgs.runCommand "rime-pk-rerank-data" { } ''
-            mkdir -p $out/share/rime-data/lua $out/share/rime-data/pk $out/share/rime-pk-rerank
+            mkdir -p $out/share/rime-data/{lua,pk,opencc} $out/share/rime-pk-rerank
             ln -s ${pksentence}/share/rime-data/lua/pksentence.so $out/share/rime-data/lua/pksentence.so
             cp ${./rime/lua/pk_rerank.lua} $out/share/rime-data/lua/pk_rerank.lua
+            cp ${./rime/pk_rerank.yaml} $out/share/rime-data/pk_rerank.yaml
             ln -s ${sentenceModel} $out/share/rime-data/pk/sentence.bin
             ln -s ${modelsNotice} $out/share/rime-data/pk/MODELS-NOTICE.txt
-            cp ${./rime/chasew.custom.yaml} $out/share/rime-pk-rerank/chasew.custom.yaml
+            ln -s ${pkgs.opencc}/share/opencc $out/share/rime-data/opencc/pk
+            cp -r ${./rime/examples} $out/share/rime-pk-rerank/examples
           '';
 
-          # pk-replay-chasew CHASEW_DIR [--set dev|fair] [--keys] [--limit N] [--custom FILE]
-          # Builds a shared data directory from nixpkgs' rime-data, the chasew schema in CHASEW_DIR
-          # (black-don-os/modules/core/chasew), octagram, this flake's rime-data and chasew.custom.yaml, then
-          # replays one of Project Key's test sets through librime. Writes JSONL to stdout (tools/tune.py).
+          # pk-replay-rime --schema ID --format FORMAT [--data DIR]… [--custom FILE] [--set dev|fair] [--keys] [--limit N]
+          # Builds a shared data directory from nixpkgs' rime-data, octagram's zh-hant data, each --data DIR
+          # (e.g. a schema of your own) and this flake's rime-data; puts --custom (default:
+          # rime/examples/<schema>.custom.yaml, else a bare include of pk_rerank.yaml) in the user directory as
+          # <schema>.custom.yaml, then replays one of Project Key's test sets through librime. JSONL on stdout,
+          # for tools/tune.py. FORMAT is how the schema's speller takes bopomofo (tools/replay.cpp):
+          # pinyin, terra, bopomofo or chasew.
           #   dev   tests/corpus/benchmark.tsv and corpus.tsv: for tuning
-          #   fair  tests/fair, the blind set: only to report the chosen settings. Its README forbids
-          #         using it to tune or select any input method.
+          #   fair  tests/fair, the blind set: only to report chosen settings. Its README forbids using it to
+          #         tune or select any input method.
           replay = pkgs.writeShellApplication {
-            name = "pk-replay-chasew";
+            name = "pk-replay-rime";
             runtimeInputs = [
               pkgs.coreutils
               pksentence
             ];
             text = ''
-              chasew=''${1:?usage: pk-replay-chasew CHASEW_DIR [--set dev|fair] [--keys] [--limit N] [--custom FILE]}
-              shift
-              custom=${./rime/chasew.custom.yaml}
-              set=dev
-              args=()
+              usage="usage: pk-replay-rime --schema ID --format pinyin|terra|bopomofo|chasew [--data DIR]... [--custom FILE] [--set dev|fair] [--keys] [--limit N]"
+              schema="" custom="" set=dev
+              data=() args=()
               while [ $# -gt 0 ]; do
                 case $1 in
+                  --schema) schema=$2; shift 2 ;;
+                  --data) data+=("$2"); shift 2 ;;
                   --custom) custom=$2; shift 2 ;;
                   --set) set=$2; shift 2 ;;
+                  -h|--help) echo "$usage"; exit 0 ;;
                   *) args+=("$1"); shift ;;
                 esac
               done
+              [ -n "$schema" ] || { echo "$usage" >&2; exit 2; }
               case $set in
                 dev) files=(${project-key}/tests/corpus/benchmark.tsv ${project-key}/tests/corpus/corpus.tsv) ;;
                 fair) files=(${project-key}/tests/fair/fresh-2026-12.tsv ${project-key}/tests/fair/fresh-2026-12-b.tsv) ;;
@@ -142,14 +151,21 @@
               work=$(mktemp -d)
               trap 'rm -rf "$work"' EXIT
               mkdir -p "$work/shared" "$work/user"
-              for dir in ${pkgs.rime-data}/share/rime-data ${octagram}/share/rime-data "$chasew" ${rime-data}/share/rime-data; do
+              for dir in ${pkgs.rime-data}/share/rime-data ${octagram}/share/rime-data "''${data[@]}" ${rime-data}/share/rime-data; do
                 cp -rsf "$dir"/. "$work/shared/"
                 chmod -R u+w "$work/shared" # directories copied from the store are read-only
               done
-              # As fcitx5.nix does: no stale build, and no learned user dictionary in the shared data.
-              rm -rf "$work/shared/build" "$work/shared/chasew_ext.txt"
-              cp -f "$custom" "$work/user/chasew.custom.yaml"
-              pk-replay --shared "$work/shared" --user "$work/user" "''${args[@]}" "''${files[@]}"
+              # As black-don-os's fcitx5.nix does: no stale build, and no learned user dictionary in the shared data.
+              rm -rf "$work/shared/build" "$work/shared/"*_ext.txt
+              if [ -z "$custom" ]; then
+                custom=${./rime/examples}/$schema.custom.yaml
+                [ -f "$custom" ] || { custom=$work/bare.yaml; printf 'patch:\n  __include: pk_rerank:/patch\n' > "$custom"; }
+              fi
+              rm -f "$work/shared/$schema.custom.yaml"
+              cp -f "$custom" "$work/user/$schema.custom.yaml"
+              # Rime deploys only the schemas default.yaml lists.
+              printf 'patch:\n  schema_list:\n    - schema: %s\n' "$schema" > "$work/user/default.custom.yaml"
+              pk-replay --shared "$work/shared" --user "$work/user" --schema "$schema" "''${args[@]}" "''${files[@]}"
             '';
           };
         in
@@ -162,7 +178,7 @@
       apps = nixpkgs.lib.genAttrs systems (system: {
         replay = {
           type = "app";
-          program = "${self.packages.${system}.replay}/bin/pk-replay-chasew";
+          program = "${self.packages.${system}.replay}/bin/pk-replay-rime";
         };
         pkscore = {
           type = "app";

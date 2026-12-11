@@ -1,0 +1,6 @@
+# luna_pinyin_simp.custom.yaml: luna_pinyin_simp with pk_rerank.
+# Its dictionary is Traditional and a simplifier filter converts the candidates, so the reranker reads the
+# Traditional text the filter started from: no opencc needed. A schema whose dictionary is Simplified sets
+#   pk_rerank/opencc: pk/s2twp.json
+patch:
+  __include: pk_rerank:/patch

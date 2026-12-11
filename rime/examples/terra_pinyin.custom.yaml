@@ -1,0 +1,6 @@
+# terra_pinyin.custom.yaml: terra_pinyin with pk_rerank.
+# terra_pinyin includes grammar:/hant? itself, so it uses the octagram grammar once grammar.yaml and
+# zh-hant-t-essay-bgw.gram (lotem/rime-octagram-data) are installed: the beam then gives the reranker better
+# sentences to choose from.
+patch:
+  __include: pk_rerank:/patch
