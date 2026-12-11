@@ -28,6 +28,7 @@ first in `engine/filters`, and `pk_rerank/*` holds the settings:
 |---|---|---|
 | `weight` | 8.0 | log10 P weight; 6–12 is a plateau on every schema measured |
 | `margin`, `skip_gap` | 0 | how far another sentence must beat Rime's first to replace it, and when to leave Rime's order alone; both only lost sentences |
+| `show_sentences` | 2 | sentences left in the menu after reranking. All `max_candidates` are still read and reranked, so the first choice is unchanged. On chasew dev the right sentence is first for 70.1%, in the top 2 for 74.5%, top 3 75.0%, all 10 75.5% |
 | `max_candidates` / `window` | 10 / 20 | sentences reordered, among the first `window` candidates. Sentences move only among their own slots, so a custom phrase listed first stays put |
 | `opencc` | `""` | conversion applied before scoring, e.g. `pk/s2twp.json` for Simplified dictionaries (OpenCC's data ships under `opencc/pk/`) |
 | `model`, `library` | `pk/sentence.bin`, `lua/pksentence.so` | looked up in the user, then the shared data directory |

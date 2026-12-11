@@ -11,6 +11,7 @@
 --     margin: 0.0              -- how far (fused, log10) a sentence must beat Rime's first one to replace it
 --     skip_gap: 0              -- leave the order alone when Rime's first leads its second by this (log10); 0: never
 --     max_candidates: 10       -- sentences read at most
+--     show_sentences: 2        -- sentences shown after reranking; the rest are dropped from the menu
 --     window: 20               -- candidates read to find them; sentences are reordered among their own slots
 --     opencc: ""               -- e.g. pk/s2twp.json for schemas whose dictionary is Simplified: the model reads
 --                              -- Traditional (Taiwan) only. Text a simplifier filter made is read before it anyway.
@@ -19,7 +20,7 @@
 --   pk_before  text written before the composition; when absent the commit history is used
 --   pk_rerank  "0" turns reranking off for the session (a baseline to compare against)
 --   pk_debug   "1" writes "pk i=<Rime's index> rime=<log10 weight> lm=<log10 P>" into each sentence's comment
---   pk_weight, pk_margin, pk_skip_gap  override the schema's values, for tuning without redeploying
+--   pk_weight, pk_margin, pk_skip_gap, pk_show  override the schema's values, for tuning without redeploying
 
 local LN10 = math.log(10)
 
@@ -122,6 +123,7 @@ function M.init(env)
   env.margin = number(config, ns .. "/margin", 0.0)
   env.skip_gap = number(config, ns .. "/skip_gap", 0)
   env.max_candidates = config:get_int(ns .. "/max_candidates") or 10
+  env.show_sentences = config:get_int(ns .. "/show_sentences") or 2
   env.window = math.max(config:get_int(ns .. "/window") or 2 * env.max_candidates, env.max_candidates)
   local cc = config:get_string(ns .. "/opencc")
   if cc and cc ~= "" then
@@ -243,11 +245,23 @@ function M.func(input, env)
     end
   end
 
-  for _, cand in ipairs(buffer) do
+  -- All the sentences were read; only the best `show_sentences` are shown (debug shows them all).
+  local show = debug and math.huge or override(context, "pk_show", env.show_sentences)
+  local shown = 0
+  local function emit(cand)
+    if genuine(cand).type == "sentence" then
+      if shown >= show then
+        return
+      end
+      shown = shown + 1
+    end
     yield(cand)
   end
+  for _, cand in ipairs(buffer) do
+    emit(cand)
+  end
   for cand in input:iter() do
-    yield(cand)
+    emit(cand)
   end
 end
 

@@ -33,5 +33,9 @@ patch:
     margin: 0.0
     skip_gap: 0
     max_candidates: 10
+    # Sentences shown after reranking (each is as long as the input, so 10 make a very long menu). On the dev
+    # set (chasew) the right sentence is first for 70.1% of inputs, in the top 2 for 74.5%, in the top 3 for 75.0%
+    # and in all 10 for 75.5%: the second slot catches most of the model's misses, often Rime's own first choice.
+    show_sentences: 2
     window: 20
     opencc: ""
